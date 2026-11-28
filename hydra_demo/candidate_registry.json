@@ -1,0 +1,148 @@
+{
+  "schema_version": 2,
+  "instrument": "EURUSD",
+  "source_timeframe": "M1",
+  "strategy_timeframe": "M5 except CAND-014 session trigger and M1 entry",
+  "runtime_mode": "adaptive_forward_validation_with_guarded_demo_execution",
+  "execution_policy": {
+    "mode": "demo_only_explicit_opt_in",
+    "broker": "Pocket Option",
+    "account": "DEMO only",
+    "allow_otc": false,
+    "allow_real": false,
+    "allow_martingale": false,
+    "orders_enabled": true,
+    "note": "Orders are possible only after explicit GUI confirmation, a verified closed 1-unit DEMO EURUSD test order, a fresh feed, a verified broker open-position snapshot, live payout >=92%, candidate-specific expiry, and all risk gates. Otherwise WAIT/blocked."
+  },
+  "candidates": [
+    {
+      "id": "CAND-001",
+      "name": "RSI14 overbought + bearish M5",
+      "runtime_enabled": true,
+      "direction": "PUT",
+      "signal": "On a completed M5 bar RSI14 >= 70, the bar closes below its open, EMA20 > EMA50, and ATR14 percentile is >67 against the preceding 120 completed M5 ATR values.",
+      "entry": "Next M5 bar open",
+      "expiry_minutes": 5,
+      "reported_train": {
+        "win_rate_pct": 55.39,
+        "trades": 735
+      },
+      "reported_validation": {
+        "win_rate_pct": 57.89,
+        "trades": 192
+      },
+      "reported_test": {
+        "win_rate_pct": 57.14,
+        "trades": 218
+      },
+      "research_status": "shadow_only",
+      "caveats": [
+        "Historical research figures are not live results.",
+        "ATR percentile implementation must be compared with the original research notebook before claiming exact parity."
+      ]
+    },
+    {
+      "id": "CAND-008",
+      "name": "Previous UTC-week low sweep/reclaim",
+      "runtime_enabled": true,
+      "direction": "CALL",
+      "signal": "A completed bullish M5 bar has a low below the previous completed UTC-week low and closes back above that level.",
+      "entry": "Next M5 bar open",
+      "expiry_minutes": 30,
+      "reported_train": {
+        "win_rate_pct": 57.27,
+        "trades": 227
+      },
+      "reported_validation": {
+        "win_rate_pct": 55.56,
+        "trades": 45
+      },
+      "reported_test": {
+        "win_rate_pct": 61.84,
+        "trades": 76
+      },
+      "research_status": "research_only",
+      "caveats": [
+        "Validation sample is small and below the 57% review threshold.",
+        "Sweep/reclaim wording is implemented from the current written definition; verify exact parity against original research implementation."
+      ]
+    },
+    {
+      "id": "CAND-010",
+      "name": "Previous UTC-day low breakdown",
+      "runtime_enabled": true,
+      "direction": "PUT",
+      "signal": "A completed M5 close crosses below the previous completed UTC-day low; the previous M5 close was at or above the level.",
+      "entry": "Next M5 bar open",
+      "expiry_minutes": 60,
+      "reported_train": {
+        "win_rate_pct": 52.35,
+        "trades": 578
+      },
+      "reported_validation": {
+        "win_rate_pct": 57.71,
+        "trades": 202
+      },
+      "reported_test": {
+        "win_rate_pct": 54.59,
+        "trades": 198
+      },
+      "research_status": "research_only",
+      "caveats": [
+        "Held-out test result is below the 57% review threshold."
+      ]
+    },
+    {
+      "id": "CAND-012",
+      "name": "EMA20/EMA50 bearish cross",
+      "runtime_enabled": true,
+      "direction": "PUT",
+      "signal": "On a completed M5 bar EMA20 crosses below EMA50 and the close is below EMA20.",
+      "entry": "Next M5 bar open",
+      "expiry_minutes": 5,
+      "reported_train": {
+        "win_rate_pct": 52.28,
+        "trades": 627
+      },
+      "reported_validation": {
+        "win_rate_pct": 58.67,
+        "trades": 229
+      },
+      "reported_test": {
+        "win_rate_pct": 54.26,
+        "trades": 193
+      },
+      "research_status": "research_only",
+      "caveats": [
+        "Held-out test result is below the 57% review threshold."
+      ]
+    },
+    {
+      "id": "CAND-014",
+      "name": "NY downside shock rebound",
+      "runtime_enabled": true,
+      "direction": "CALL",
+      "signal": "A completed 18:00-17:00 America/New_York session has log return <= -1.0 times the mean absolute log return of the previous 20 valid sessions. Session coverage must be >=99%, with no gap >5 minutes.",
+      "entry": "Next 18:00 America/New_York M1 open",
+      "expiry_minutes": 30,
+      "reported_train": {
+        "win_rate_pct": 68.75,
+        "trades": 32
+      },
+      "reported_validation": {
+        "win_rate_pct": 64.71,
+        "trades": 17
+      },
+      "reported_test": {
+        "win_rate_pct": 69.23,
+        "trades": 13
+      },
+      "research_status": "research_only",
+      "caveats": [
+        "Only 62 pooled trades.",
+        "Zero eligible forward trades through 2026-11-13; require at least 100 forward trades before review.",
+        "Session timezone and completeness checks are mandatory."
+      ]
+    }
+  ]
+}
