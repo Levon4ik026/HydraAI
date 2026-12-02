@@ -235,9 +235,9 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
             if parsed.tzinfo is None:
                 raise ValueError("Timezone missing.")
 
-            minute = parsed.astimezone(timezone.utc).replace(
-                second=0, microsecond=0
-            )
+            minute = parsed.astimezone(timezone.utc)
+            if minute.second or minute.microsecond:
+                raise ValueError("Existing candle is not aligned to M1.")
 
             if minute >= current_minute:
                 csv_future += 1
@@ -253,6 +253,10 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
 
             if minute in merged:
                 csv_duplicates += 1
+                if any(Decimal(merged[minute][field]) != Decimal(values[field])
+                       for field in ("open", "high", "low", "close")):
+                    csv_invalid += 1
+                continue
 
             merged[minute] = values
 
@@ -261,6 +265,11 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
             InvalidOperation, OverflowError
         ):
             csv_invalid += 1
+
+    if csv_invalid or csv_future:
+        print("HISTORY REJECTED: existing archive contains invalid or unfinished candles.",
+              f"invalid={csv_invalid}", f"future={csv_future}", flush=True)
+        return
 
     csv_before = len(merged)
 
@@ -276,7 +285,10 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
             if not isinstance(candle, list) or len(candle) != 5:
                 raise ValueError("Invalid candle shape.")
 
-            stamp = int(candle[0])
+            raw_stamp = Decimal(str(candle[0]))
+            if not raw_stamp.is_finite() or raw_stamp != raw_stamp.to_integral_value():
+                raise ValueError("Non-integral history timestamp.")
+            stamp = int(raw_stamp)
 
             if stamp <= 0 or stamp % 60 != 0:
                 raise ValueError("Invalid candle timestamp.")
@@ -336,6 +348,11 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
             InvalidOperation, OverflowError, OSError
         ):
             rejected += 1
+
+    if rejected:
+        print("HISTORY REJECTED: invalid incoming candles; archive unchanged.",
+              f"rejected={rejected}", flush=True)
+        return
 
     # 3. ????????? ???????????? ????.
     # ?? ?????? ?? ????????? ?????? ????? ??????? ???????? ?????.
@@ -407,12 +424,14 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
         ordered.append(values)
 
     # 5. ?????????? ??????????? ???????.
-    file.seek(0)
-    file.truncate()
-
-    writer.writeheader()
-    writer.writerows(ordered)
-    file.flush()
+    # Avoid rewriting a valid archive if this batch contributes no new
+    # minutes. Conflicts are retained in the revision log for review.
+    if server_added or csv_duplicates:
+        file.seek(0)
+        file.truncate()
+        writer.writeheader()
+        writer.writerows(ordered)
+        file.flush()
 
     state["last_saved_minute"] = (
         ordered_minutes[-1] if ordered_minutes else None
