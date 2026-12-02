@@ -227,8 +227,15 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
     csv_duplicates = 0
     csv_invalid = 0
     csv_future = 0
+    csv_out_of_order = False
+    previous_minute = None
 
-    for row in csv.DictReader(file):
+    reader = csv.DictReader(file)
+    required = {"datetime_utc", "open", "high", "low", "close"}
+    if not required.issubset(reader.fieldnames or []):
+        print("HISTORY REJECTED: invalid archive header.", flush=True)
+        return
+    for row in reader:
         try:
             parsed = datetime.fromisoformat(row["datetime_utc"])
 
@@ -242,6 +249,10 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
             if minute >= current_minute:
                 csv_future += 1
                 continue
+
+            if previous_minute is not None and minute < previous_minute:
+                csv_out_of_order = True
+            previous_minute = minute
 
             values = parse_ohlc(
                 row["open"],
@@ -426,7 +437,7 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
     # 5. ?????????? ??????????? ???????.
     # Avoid rewriting a valid archive if this batch contributes no new
     # minutes. Conflicts are retained in the revision log for review.
-    if server_added or csv_duplicates:
+    if server_added or csv_duplicates or csv_out_of_order:
         file.seek(0)
         file.truncate()
         writer.writeheader()
