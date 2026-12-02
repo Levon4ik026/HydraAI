@@ -7,7 +7,11 @@ permissions:
   contents: read
 jobs:
   regressions:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -15,6 +19,6 @@ jobs:
         with:
           python-version: '3.13'
       - name: Compile changed modules
-        run: python -m py_compile main.py hydra_data_quality.py tests/test_connection_safety.py
+        run: python -m py_compile main.py hydra_data_quality.py guest_feed_reconnect.py hydra_demo/candle_archive.py tests/test_connection_safety.py
       - name: Run offline safety tests
         run: python -m unittest discover -s tests -p test_connection_safety.py -v
