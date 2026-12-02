@@ -8,7 +8,7 @@ from PySide6.QtWidgets import (
     QPushButton, QFrame, QStackedWidget, QTextEdit, QGridLayout, QMessageBox,
     QSizePolicy, QTabWidget, QInputDialog, QLineEdit, QSpinBox
 )
-from hydra_data_quality import load_and_check
+from hydra_data_quality import load_and_check, completed_window_ready
 from hydra_strategy_core import analyze_candles
 from hydra_demo.engine import Candle as DemoCandle
 from hydra_demo.runtime import CandidateMonitor
@@ -178,6 +178,9 @@ class HydraWindow(QMainWindow):
         try:
             q=load_and_check(DATA)
             self.last_quality=q
+            self.last_adaptive_result = None
+            self.signal.setText('ОЖИДАНИЕ')
+            self.signal.setStyleSheet(f'color:{AMBER}')
             candles=q['candles']; rep=q['report']; self.candles_count.set(rep['rows_total'], 'Строк в исходном CSV')
             self.quality.set(q['status'],f"Ошибок: {rep['rows_invalid']} • Разрывов: {len(rep['gaps'])}")
             if candles:
@@ -210,14 +213,14 @@ class HydraWindow(QMainWindow):
                 self.gaps.set(len(rep['gaps']), 'Разрывы по всей истории')
                 if len(candles)>=200:
                     recent=candles[-200:]; continuous=all((b['time']-a['time']).total_seconds()==60 for a,b in zip(recent[:-1],recent[1:]))
-                    if q['status']=='FRESH' and continuous:
+                    if self.connection_status == 'CONNECTED' and continuous and completed_window_ready(q, datetime.now(timezone.utc), minimum=200):
                         start=recent[0]['close']; end=recent[-1]['close']; pct=(end/start-1)*100 if start else 0
                         direction='Рост' if pct>0 else 'Снижение' if pct<0 else 'Без изменения'
                         self.trend.set(f'{direction}  {pct:+.4f}%', 'Изменение внутри рабочего окна 200 свечей')
                         # Adaptive layer observes only validated, completed CSV candles.
                         try:
                             demo_candles = [DemoCandle(c['time'].astimezone(timezone.utc), float(c['open']), float(c['high']), float(c['low']), float(c['close'])) for c in candles]
-                            if len(demo_candles) < 275:
+                            if not completed_window_ready(q, datetime.now(timezone.utc)):
                                 self.last_adaptive_result = None
                                 self.adaptive_status.set('WAIT', f'Для расчёта всех пяти кандидатов нужно минимум 275 завершённых свечей; сейчас {len(demo_candles)}')
                             else:
@@ -291,7 +294,13 @@ class HydraWindow(QMainWindow):
             else:
                 self.feed.set("??????????", "????? ?? ???????")
                 self.start_btn.setText('?  ????????? ???? ??????')
-        except Exception as e: self.log('Ошибка обновления панели: '+str(e))
+        except Exception as e:
+            self.last_quality = None
+            self.last_adaptive_result = None
+            self.adaptive_status.set('WAIT', 'Ошибка проверки данных')
+            self.signal.setText('ОЖИДАНИЕ')
+            self.signal.setStyleSheet(f'color:{AMBER}')
+            self.log('Ошибка обновления панели: '+str(e))
     @staticmethod
     def change(candles,minutes):
         if len(candles)<=minutes: return 'Недостаточно данных'
@@ -379,7 +388,7 @@ class HydraWindow(QMainWindow):
         if self.connection_status != "CONNECTED":
             return
         q = self.last_quality
-        if not q or q.get("status") != "FRESH":
+        if not completed_window_ready(q, datetime.now(timezone.utc)):
             return
         completed = q.get("candles", [])
         if len(completed) < 275:
@@ -445,7 +454,7 @@ class HydraWindow(QMainWindow):
         if self.execution_worker.state() == QProcess.ProcessState.Running:
             QMessageBox.information(self, "DEMO", "Исполнитель ещё завершает предыдущую операцию. Дождись статуса STOPPED.")
             return
-        if self.connection_status != "CONNECTED" or not self.last_quality or self.last_quality.get("status") != "FRESH":
+        if self.connection_status != "CONNECTED" or not completed_window_ready(self.last_quality, datetime.now(timezone.utc)):
             QMessageBox.warning(self, "DEMO заблокирован", "Сначала запусти сбор данных и дождись свежего непрерывного потока EURUSD.")
             return
         stake = self.stake_spin.value()
@@ -539,6 +548,8 @@ class HydraWindow(QMainWindow):
         self.log(f"DEMO исполнитель завершён; code={code}, status={status}.")
 
     def handle_live_tick(self, payload):
+        if self.connection_status != "CONNECTED":
+            return
         try:
             tick_time = datetime.fromisoformat(payload["time"])
             minute = datetime.fromisoformat(payload["minute"])
@@ -570,6 +581,12 @@ class HydraWindow(QMainWindow):
             if tick_time.tzinfo is None or minute.tzinfo is None:
                 raise ValueError("LIVE timestamps must include timezone")
 
+            now = datetime.now(timezone.utc)
+            tick_utc = tick_time.astimezone(timezone.utc)
+            boundary = now.replace(second=0, microsecond=0)
+            age = (now - tick_utc).total_seconds()
+            if not -2 <= age <= 5 or minute != boundary or tick_utc.replace(second=0, microsecond=0) != boundary:
+                return
             self.live_price = price
             self.live_candle = candle
 
@@ -613,6 +630,14 @@ class HydraWindow(QMainWindow):
                         raise ValueError("Unknown connection status")
 
                     self.connection_status = status
+                    if status != "CONNECTED":
+                        self.live_price = None
+                        self.live_candle = None
+                        self.last_quality = None
+                        self.last_adaptive_result = None
+                        self.adaptive_status.set("WAIT", "Соединение отсутствует")
+                        self.signal.setText("ОЖИДАНИЕ")
+                        self.signal.setStyleSheet(f"color:{AMBER}")
 
                     if status == "CONNECTING":
                         self.connection.setText("???????????: ???????????????...")
@@ -663,6 +688,8 @@ class HydraWindow(QMainWindow):
         self.live_price = None
         self.live_candle = None
         self.connection_status = "STOPPED"
+        self.last_quality = None
+        self.last_adaptive_result = None
         self.observer_stdout_buffer = ''
         code = args[0] if args else '??????????'
         self.log(f'??????? ??????????. ???: {code}')
