@@ -171,7 +171,8 @@ class ExistingRecoveryTests(unittest.TestCase):
     def recover(self, incoming):
         import contextlib
         import io
-        with self.path.open("a+", encoding="utf-8-sig", newline="") as stream:
+        from hydra_demo.candle_archive import CandleArchive
+        with CandleArchive(self.path) as stream:
             writer = csv.DictWriter(stream, fieldnames=FIELDS)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.merge({"asset": "EURUSD", "period": 60, "candles": incoming},
@@ -306,6 +307,58 @@ class ObservedCandleTests(unittest.TestCase):
         current, closed, _ = self.tick(None, 85)
         self.assertIsNone(closed)
         self.assertFalse(current["complete"])
+
+
+class AtomicArchiveTests(unittest.TestCase):
+    def setUp(self):
+        from hydra_demo.candle_archive import CandleArchive
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "archive.csv"
+        self.archive = CandleArchive(self.path)
+        with self.path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows(rows(2))
+
+    def test_replace_then_append_uses_new_archive(self):
+        with self.archive as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            stream.replace_rows(rows(3)[:-1])
+            writer.writerow(rows(3)[-1])
+            stream.flush()
+        with self.path.open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual(list(csv.DictReader(stream)), rows(3))
+
+    def test_failed_replace_preserves_original_and_reopens(self):
+        from unittest.mock import patch
+        original = self.path.read_bytes()
+        with self.archive as stream:
+            with patch("hydra_demo.candle_archive.os.replace", side_effect=PermissionError("blocked")):
+                with self.assertRaises(PermissionError):
+                    stream.replace_rows(rows(3))
+            self.assertEqual(self.path.read_bytes(), original)
+            stream.seek(0)
+            self.assertEqual(list(csv.DictReader(stream)), rows(2))
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+
+    def test_failed_serialization_preserves_original(self):
+        original = self.path.read_bytes()
+        with self.archive as stream:
+            with self.assertRaises(ValueError):
+                stream.replace_rows([dict(rows(1)[0], invalid_field="bad")])
+            self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
+
+    def test_failed_fsync_preserves_original(self):
+        from unittest.mock import patch
+        original = self.path.read_bytes()
+        with self.archive as stream:
+            with patch("hydra_demo.candle_archive.os.fsync", side_effect=OSError("disk error")):
+                with self.assertRaises(OSError):
+                    stream.replace_rows(rows(3))
+            self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(list(self.path.parent.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":
