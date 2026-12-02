@@ -20,5 +20,19 @@ jobs:
           python-version: '3.13'
       - name: Compile changed modules
         run: python -m py_compile main.py hydra_data_quality.py guest_feed_reconnect.py hydra_demo/candle_archive.py tests/test_connection_safety.py
+      - name: Install timezone data
+        run: python -m pip install tzdata
       - name: Run offline safety tests
         run: python -m unittest discover -s tests -p test_connection_safety.py -v
+  existing-regressions:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+      - name: Run existing and new offline tests
+        run: python -m pytest tests -q
