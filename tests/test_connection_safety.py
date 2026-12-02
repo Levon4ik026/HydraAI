@@ -212,9 +212,22 @@ class ExistingRecoveryTests(unittest.TestCase):
 
     def test_same_history_does_not_rewrite_archive(self):
         records = rows(3)
-        self.write_rows(list(reversed(records)))
+        self.write_rows(records)
         original = self.path.read_bytes()
         self.recover([self.server_row(row) for row in records])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_existing_unordered_archive_is_sorted(self):
+        records = rows(3)
+        self.write_rows(list(reversed(records)))
+        self.recover([self.server_row(row) for row in records])
+        with self.path.open(encoding="utf-8-sig", newline="") as stream:
+            self.assertEqual(list(csv.DictReader(stream)), records)
+
+    def test_existing_invalid_header_is_preserved(self):
+        self.path.write_text("invalid_header\n", encoding="utf-8")
+        original = self.path.read_bytes()
+        self.recover([self.server_row(rows(1)[0])])
         self.assertEqual(self.path.read_bytes(), original)
 
     def test_conflicting_server_revision_is_logged_not_applied(self):
