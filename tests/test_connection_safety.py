@@ -248,6 +248,114 @@ class ExistingRecoveryTests(unittest.TestCase):
         self.recover([self.server_row(rows(4)[0])])
         self.assertEqual(self.path.read_bytes(), original)
 
+    def make_analysis_panel(self):
+        """Actual refresh_data + actual adaptive engine; no Qt or execution worker."""
+        import ast
+        from types import SimpleNamespace
+        from unittest.mock import Mock, MagicMock
+        from hydra_demo.engine import Candle
+        from hydra_demo.runtime import CandidateMonitor
+        from hydra_strategy_core import analyze_candles
+
+        source = Path(__file__).resolve().parents[1] / "main.py"
+        tree = ast.parse(source.read_text(encoding="utf-8-sig"))
+        window = next(node for node in tree.body if isinstance(node, ast.ClassDef)
+                      and node.name == "HydraWindow")
+        function = next(node for node in window.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "refresh_data")
+
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+        running = object()
+        namespace = dict(
+            DATA=self.path,
+            load_and_check=lambda path: load_and_check(path, now=NOW),
+            completed_window_ready=completed_window_ready,
+            datetime=FixedClock, timezone=timezone,
+            DemoCandle=Candle, analyze_candles=Mock(wraps=analyze_candles),
+            GREEN="green", RED="red", AMBER="amber",
+            QProcess=SimpleNamespace(ProcessState=SimpleNamespace(Running=running)),
+        )
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        panel = MagicMock()
+        panel.connection_status = "DISCONNECTED"
+        panel.live_price = None
+        panel.live_candle = None
+        panel.demo_autotrade_enabled = False
+        panel.demo_eligible_candidates = None
+        panel.observer.state.return_value = running
+        panel.change.return_value = "0.00000%"
+        panel.candidate_monitor = Mock(wraps=CandidateMonitor(
+            self.path.parent / "analysis", started_at=NOW, payout=0.92))
+        return panel, namespace["refresh_data"], namespace["analyze_candles"]
+
+    def test_analysis_stays_blocked_until_all_missing_minutes_recovered(self):
+        records = rows()
+        self.write_rows(records)
+        panel, refresh, technical = self.make_analysis_panel()
+
+        # A fresh-looking disk cache is not permission to analyze a disconnected feed.
+        refresh(panel)
+        self.assertIsNone(panel.last_adaptive_result)
+        panel.candidate_monitor.process.assert_not_called()
+        technical.assert_not_called()
+        panel.log.assert_not_called()
+
+        # Model a three-minute data outage and partial backfill.
+        self.write_rows(records[:-3])
+        panel.connection_status = "CONNECTED"
+        self.recover([self.server_row(records[-3])])
+        refresh(panel)
+        self.assertIsNone(panel.last_adaptive_result)
+        panel.candidate_monitor.process.assert_not_called()
+        technical.assert_not_called()
+
+        # Historical OHLC for all missing minutes is now present.
+        self.recover([self.server_row(row) for row in records[-2:]])
+        refresh(panel)
+        panel.log.assert_not_called()
+        self.assertIsNotNone(panel.last_adaptive_result)
+        self.assertIn("regime", panel.last_adaptive_result)
+        self.assertEqual(panel.last_adaptive_result["new_signals"], 0)
+        panel.candidate_monitor.process.assert_called_once()
+        self.assertFalse(panel.candidate_monitor.process.call_args.kwargs["allow_new_signals"])
+        technical.assert_called_once()
+        panel.execution_worker.write.assert_not_called()
+
+    def test_conflicting_backfill_keeps_analysis_blocked(self):
+        records = rows()
+        self.write_rows(records[:-1])
+        panel, refresh, technical = self.make_analysis_panel()
+        panel.connection_status = "CONNECTED"
+        self.recover([self.server_row(dict(records[-2], close="1.10015")),
+                      self.server_row(records[-1])])
+        refresh(panel)
+        self.assertEqual(panel.last_quality["status"], "INVALID")
+        self.assertIsNone(panel.last_adaptive_result)
+        panel.candidate_monitor.process.assert_not_called()
+        technical.assert_not_called()
+        panel.execution_worker.write.assert_not_called()
+
+    def test_failed_storage_commit_keeps_analysis_blocked(self):
+        from unittest.mock import patch
+        records = rows()
+        self.write_rows(records[:-1])
+        original = self.path.read_bytes()
+        panel, refresh, technical = self.make_analysis_panel()
+        panel.connection_status = "CONNECTED"
+        with patch("hydra_demo.candle_archive.os.replace", side_effect=PermissionError("busy")):
+            with self.assertRaises(PermissionError):
+                self.recover([self.server_row(records[-1])])
+        self.assertEqual(self.path.read_bytes(), original)
+        refresh(panel)
+        self.assertIsNone(panel.last_adaptive_result)
+        panel.candidate_monitor.process.assert_not_called()
+        technical.assert_not_called()
+        panel.execution_worker.write.assert_not_called()
+
 
 class ObservedCandleTests(unittest.TestCase):
     def setUp(self):
