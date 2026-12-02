@@ -173,6 +173,29 @@ async def recv_binary_attachment(ws, timeout=10, heartbeat=None):
 from datetime import datetime, timezone
 import json
 
+def aggregate_observed_tick(current, tick_time, price):
+    """Aggregate observed ticks without inventing OHLC for interrupted minutes.
+
+    First observed minute and first minute following a gap are partial.
+    Returns (current, closed_or_none, accepted).
+    """
+    minute = tick_time.replace(second=0, microsecond=0)
+    if current is not None and tick_time < current["last_tick"]:
+        return current, None, False
+    if current is not None and minute == current["minute"]:
+        current["high"] = max(current["high"], price)
+        current["low"] = min(current["low"], price)
+        current["close"] = price
+        current["last_tick"] = tick_time
+        return current, None, True
+    adjacent = current is not None and (minute - current["minute"]).total_seconds() == 60
+    closed = current if adjacent and current["complete"] else None
+    return {
+        "minute": minute, "open": price, "high": price, "low": price,
+        "close": price, "last_tick": tick_time, "complete": adjacent,
+    }, closed, True
+
+
 def emit_live_tick(tick_time, price, candle):
     message = {
         "time": tick_time.isoformat(),
@@ -1010,68 +1033,21 @@ async def run_session(token, writer, file, state,
                     counters["saved_minute_ticks"] += 1
                     continue
 
-                if current is None:
-                    if (
-                        event_name == "updateStream"
-                        and state["last_saved_minute"] is not None
-                    ):
-                        missing = int(
-                            (minute - state["last_saved_minute"]).total_seconds() / 60
-                        ) - 1
-
-                        if missing > 0:
-                            print(
-                                "WARNING: missing minute candles before live stream:",
-                                missing,
-                                "| last_saved=",
-                                state["last_saved_minute"].isoformat(),
-                                "| first_live=",
-                                minute.isoformat(),
-                                flush=True,
-                            )
-
-                    current = {
-                        "minute": minute,
-                        "open": price,
-                        "high": price,
-                        "low": price,
-                        "close": price,
-                    }
-                    state["current_candle"] = current
-
-                elif minute < current["minute"]:
-                    counters["rejected"] += 1
+                # Historical or unrelated list messages must not construct live OHLC.
+                if event_name != "updateStream":
                     continue
 
-                elif minute > current["minute"]:
-                    gap = (
-                        minute - current["minute"]
-                    ).total_seconds()
+                current, closed, accepted = aggregate_observed_tick(current, tick_time, price)
+                if not accepted:
+                    counters["rejected"] += 1
+                    continue
+                state["current_candle"] = current
+                if closed is not None:
+                    save_candle(writer, file, closed)
+                    state["last_saved_minute"] = closed["minute"]
 
-                    if gap > 60:
-                        print(
-                            "WARNING: missing minute candles:",
-                            int(gap / 60) - 1
-                        )
-
-                    save_candle(writer, file, current)
-                    state["last_saved_minute"] = current["minute"]
-
-                    current = {
-                        "minute": minute,
-                        "open": price,
-                        "high": price,
-                        "low": price,
-                        "close": price,
-                    }
-                    state["current_candle"] = current
-
-                else:
-                    current["high"] = max(current["high"], price)
-                    current["low"] = min(current["low"], price)
-                    current["close"] = price
-
-                if event_name == "updateStream":
+                # Do not publish a partial first minute as a complete live candle.
+                if current["complete"]:
                     emit_live_tick(tick_time, price, current)
 
                 counters["received"] += 1
@@ -1206,6 +1182,9 @@ async def main():
                 raise
 
             except Exception as error:
+                # The interrupted minute must be recovered from historical OHLC,
+                # not continued using ticks from a different connection.
+                state["current_candle"] = None
                 attempt += 1
                 delay = min(2 ** (attempt - 1), MAX_RECONNECT_DELAY)
 
