@@ -11,6 +11,7 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import websockets
+from hydra_demo.candle_archive import CandleArchive
 
 
 URL = "wss://try-demo-eu.po.market/socket.io/?EIO=4&transport=websocket"
@@ -461,11 +462,7 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
     # Avoid rewriting a valid archive if this batch contributes no new
     # minutes. Conflicts are retained in the revision log for review.
     if server_added or csv_duplicates or csv_out_of_order:
-        file.seek(0)
-        file.truncate()
-        writer.writeheader()
-        writer.writerows(ordered)
-        file.flush()
+        file.replace_rows(ordered)
 
     state["last_saved_minute"] = (
         ordered_minutes[-1] if ordered_minutes else None
@@ -1134,11 +1131,7 @@ async def main():
         "invalid_rows": 0,
     }
 
-    with CSV_PATH.open(
-        "a+",
-        newline="",
-        encoding="utf-8-sig"
-    ) as file:
+    with CandleArchive(CSV_PATH) as file:
 
         writer = csv.DictWriter(
             file,
