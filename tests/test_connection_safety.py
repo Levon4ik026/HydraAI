@@ -130,5 +130,110 @@ class ConnectionSafetyTests(unittest.TestCase):
                                    old_value="1.10010", server_value="1.100100")])
         self.assertTrue(completed_window_ready(self.load(records), NOW))
 
+class ExistingRecoveryTests(unittest.TestCase):
+    """Exercise the existing merge function without importing the network client."""
+
+    def setUp(self):
+        import ast
+        from decimal import Decimal, InvalidOperation
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name) / "eurusd_guest_candles.csv"
+        source = Path(__file__).resolve().parents[1] / "guest_feed_reconnect.py"
+        tree = ast.parse(source.read_text(encoding="utf-8-sig"))
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "merge_history_candles")
+
+        class FixedClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+
+        namespace = dict(csv=csv, datetime=FixedClock, timezone=timezone,
+                         Decimal=Decimal, InvalidOperation=InvalidOperation,
+                         ASSET="EURUSD", PERIOD=60, PO_TIME_OFFSET_SECONDS=7200)
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        self.merge = namespace["merge_history_candles"]
+        self.state = {"last_saved_minute": None, "current_candle": None}
+        self.counters = {"history_rows": 0}
+
+    def write_rows(self, records):
+        with self.path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            writer.writeheader()
+            writer.writerows(records)
+
+    @staticmethod
+    def server_row(row):
+        return [int(datetime.fromisoformat(row["datetime_utc"]).timestamp()),
+                row["open"], row["close"], row["high"], row["low"]]
+
+    def recover(self, incoming):
+        import contextlib
+        import io
+        with self.path.open("a+", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=FIELDS)
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.merge({"asset": "EURUSD", "period": 60, "candles": incoming},
+                           stream, writer, self.state, self.counters, timestamp_offset=0)
+
+    def test_existing_gap_is_filled(self):
+        records = rows(275)
+        self.write_rows(records[:20] + records[21:])
+        self.recover([self.server_row(records[20])])
+        quality = load_and_check(self.path, now=NOW)
+        self.assertTrue(completed_window_ready(quality, NOW))
+        self.assertEqual(len(quality["candles"]), 275)
+
+    def test_invalid_existing_row_is_not_deleted(self):
+        records = rows(3)
+        records[0]["close"] = "broken"
+        self.write_rows(records)
+        original = self.path.read_bytes()
+        self.recover([self.server_row(rows(4)[0])])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertIsNone(self.state["last_saved_minute"])
+
+    def test_conflicting_existing_duplicate_is_not_overwritten(self):
+        records = rows(3)
+        self.write_rows(records + [dict(records[0], close="1.10015")])
+        original = self.path.read_bytes()
+        self.recover([self.server_row(rows(4)[0])])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_invalid_incoming_batch_does_not_partially_rewrite_archive(self):
+        records = rows(4)
+        self.write_rows(records[2:])
+        original = self.path.read_bytes()
+        bad = self.server_row(records[0])
+        bad[0] += 0.5
+        self.recover([self.server_row(records[1]), bad])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_same_history_does_not_rewrite_archive(self):
+        records = rows(3)
+        self.write_rows(list(reversed(records)))
+        original = self.path.read_bytes()
+        self.recover([self.server_row(row) for row in records])
+        self.assertEqual(self.path.read_bytes(), original)
+
+    def test_conflicting_server_revision_is_logged_not_applied(self):
+        records = rows(3)
+        self.write_rows(records)
+        original = self.path.read_bytes()
+        changed = dict(records[-1], close="1.10015")
+        self.recover([self.server_row(changed)])
+        self.assertEqual(self.path.read_bytes(), original)
+        self.assertEqual(load_and_check(self.path, now=NOW)["status"], "INVALID")
+
+    def test_existing_unaligned_timestamp_is_not_rounded(self):
+        records = rows(3)
+        records[0]["datetime_utc"] = (BOUNDARY-timedelta(seconds=179)).isoformat()
+        self.write_rows(records)
+        original = self.path.read_bytes()
+        self.recover([self.server_row(rows(4)[0])])
+        self.assertEqual(self.path.read_bytes(), original)
+
+
 if __name__ == "__main__":
     unittest.main()
