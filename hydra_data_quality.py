@@ -22,6 +22,8 @@ def parse_candle(row):
             return None
 
         timestamp = timestamp.astimezone(timezone.utc)
+        if timestamp.second or timestamp.microsecond:
+            return None
 
         prices = {}
 
@@ -89,6 +91,7 @@ def load_and_check(csv_path, now=None):
         "rows_total": 0,
         "rows_invalid": 0,
         "duplicates": 0,
+        "conflicting_duplicates": 0,
         "gaps": [],
         "latest_age_seconds": None,
         "latest_candle_utc": None,
@@ -144,7 +147,7 @@ def load_and_check(csv_path, now=None):
                 else:
                     valid_candles.append(candle)
 
-    except (OSError, csv.Error) as error:
+    except (OSError, UnicodeError, csv.Error) as error:
         report["errors"].append(
             f"Ошибка чтения CSV: {error}"
         )
@@ -174,7 +177,15 @@ def load_and_check(csv_path, now=None):
     unique = {}
 
     for candle in valid_candles:
-        unique[candle["time"]] = candle
+        stamp = candle["time"]
+        previous = unique.get(stamp)
+        if previous is not None and previous != candle:
+            report["conflicting_duplicates"] += 1
+        unique[stamp] = candle
+
+    if report["conflicting_duplicates"]:
+        report["errors"].append("Conflicting OHLC for the same UTC minute.")
+        return result("INVALID", [])
 
     candles = sorted(
         unique.values(),
@@ -246,3 +257,28 @@ def load_and_check(csv_path, now=None):
         return result("STALE", candles)
 
     return result("FRESH", candles)
+
+
+def completed_window_ready(quality, now, *, minimum=275):
+    """Fail closed unless the latest completed M1 window is current and continuous.
+
+    This is a data-quality check, not authorization or proof of source identity.
+    """
+    if now.tzinfo is None or now.utcoffset() is None:
+        return False
+    if not quality or quality.get("status") != "FRESH" or minimum < 1:
+        return False
+    candles = quality.get("candles", [])
+    if len(candles) < minimum:
+        return False
+    boundary = now.astimezone(timezone.utc).replace(second=0, microsecond=0)
+    expected = boundary - timedelta(minutes=minimum)
+    try:
+        for candle in candles[-minimum:]:
+            stamp = candle["time"]
+            if stamp.tzinfo is None or stamp.utcoffset() is None or stamp != expected:
+                return False
+            expected += timedelta(minutes=1)
+    except (KeyError, TypeError, AttributeError, ValueError, OverflowError):
+        return False
+    return True
