@@ -92,6 +92,7 @@ def load_and_check(csv_path, now=None):
         "rows_invalid": 0,
         "duplicates": 0,
         "conflicting_duplicates": 0,
+        "revision_conflict_minutes": 0,
         "gaps": [],
         "latest_age_seconds": None,
         "latest_candle_utc": None,
@@ -200,6 +201,39 @@ def load_and_check(csv_path, now=None):
         report["warnings"].append(
             "Обнаружены повторные временные отметки."
         )
+
+    # The legacy collector retains original OHLC and records conflicting
+    # server revisions separately. Never silently trust those minutes.
+    revision_path = (path.with_name("candle_revision_log.csv")
+                     if path.name == "eurusd_guest_candles.csv"
+                     else path.with_name(path.stem + "_revision_log.csv"))
+    try:
+        if revision_path.exists():
+            conflicts = set()
+            with revision_path.open("r", encoding="utf-8-sig", newline="") as stream:
+                reader = csv.DictReader(stream)
+                required = {"datetime_utc", "field", "old_value", "server_value"}
+                if not required.issubset(reader.fieldnames or []):
+                    raise ValueError("Invalid revision log header")
+                for row in reader:
+                    stamp = datetime.fromisoformat(row["datetime_utc"])
+                    if stamp.tzinfo is None or stamp.utcoffset() is None:
+                        raise ValueError("Revision timestamp lacks timezone")
+                    stamp = stamp.astimezone(timezone.utc)
+                    if stamp.second or stamp.microsecond or row["field"] not in {"open", "high", "low", "close"}:
+                        raise ValueError("Invalid revision log record")
+                    old, new = Decimal(row["old_value"]), Decimal(row["server_value"])
+                    if not all(v.is_finite() and v > 0 for v in (old, new)):
+                        raise ValueError("Invalid revision price")
+                    if old != new and stamp in unique:
+                        conflicts.add(stamp)
+            report["revision_conflict_minutes"] = len(conflicts)
+            if conflicts:
+                report["errors"].append("Unresolved OHLC revisions in this candle archive.")
+                return result("INVALID", [])
+    except (OSError, UnicodeError, csv.Error, KeyError, TypeError, ValueError, InvalidOperation, OverflowError) as error:
+        report["errors"].append(f"Cannot validate candle revision log: {error}")
+        return result("INVALID", [])
 
     latest_time = candles[-1]["time"]
 
