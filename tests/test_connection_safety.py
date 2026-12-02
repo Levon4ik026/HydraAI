@@ -87,5 +87,48 @@ class ConnectionSafetyTests(unittest.TestCase):
         self.assertFalse(completed_window_ready(None, NOW))
         self.assertFalse(completed_window_ready(self.load(rows()), NOW.replace(tzinfo=None)))
 
+    def write_revisions(self, records, name="candles_revision_log.csv"):
+        path = self.path.with_name(name)
+        with path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=("datetime_utc", "field", "old_value", "server_value"))
+            writer.writeheader()
+            writer.writerows(records)
+
+    def test_revision_conflict_blocks_archive(self):
+        records = rows()
+        self.write_revisions([dict(datetime_utc=records[0]["datetime_utc"], field="close",
+                                   old_value="1.10010", server_value="1.10015")])
+        quality = self.load(records)
+        self.assertEqual(quality["status"], "INVALID")
+        self.assertEqual(quality["report"]["revision_conflict_minutes"], 1)
+
+    def test_revision_outside_archive_does_not_block(self):
+        self.write_revisions([dict(datetime_utc=(BOUNDARY-timedelta(days=1)).isoformat(),
+                                   field="close", old_value="1.1", server_value="1.2")])
+        self.assertTrue(completed_window_ready(self.load(rows()), NOW))
+
+    def test_unrelated_archive_revision_log_ignored(self):
+        records = rows()
+        self.write_revisions([dict(datetime_utc=records[0]["datetime_utc"], field="close",
+                                   old_value="1.1", server_value="1.2")], name="candle_revision_log.csv")
+        self.assertTrue(completed_window_ready(self.load(records), NOW))
+
+    def test_legacy_revision_log_is_checked(self):
+        self.path = self.path.with_name("eurusd_guest_candles.csv")
+        records = rows()
+        self.write_revisions([dict(datetime_utc=records[-1]["datetime_utc"], field="close",
+                                   old_value="1.1", server_value="1.2")], name="candle_revision_log.csv")
+        self.assertEqual(self.load(records)["status"], "INVALID")
+
+    def test_corrupt_revision_log_fails_closed(self):
+        self.path.with_name("candles_revision_log.csv").write_text("bad header\n", encoding="utf-8")
+        self.assertEqual(self.load(rows())["status"], "INVALID")
+
+    def test_equal_revision_price_is_not_conflict(self):
+        records = rows()
+        self.write_revisions([dict(datetime_utc=records[-1]["datetime_utc"], field="close",
+                                   old_value="1.10010", server_value="1.100100")])
+        self.assertTrue(completed_window_ready(self.load(records), NOW))
+
 if __name__ == "__main__":
     unittest.main()
