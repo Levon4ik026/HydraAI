@@ -53,7 +53,7 @@ for row in rows:
  if key in seen: continue
  seen.add(key); row['holdout']=stats(row['holdout']); row['passed']=row['holdout']['n']>=50 and row['holdout']['wr']>=.57
  selected.append(row)
- if len(selected)==5: break
+ if len(selected)==38: break
 Path('research/results').mkdir(exist_ok=True)
-Path('research/results/wave5.json').write_text(json.dumps(dict(candles=n,first=str(t.iloc[0]),last=str(t.iloc[-1]),qualified_before_holdout=len(rows),candidates=selected),indent=2))
+Path('research/results/wave5.json').write_text(json.dumps(dict(candles=n,first=str(t.iloc[0]),last=str(t.iloc[-1]),qualified_before_holdout=len(rows),exploratory_only=True,candidates=selected),indent=2))
 print(Path('research/results/wave5.json').read_text())
