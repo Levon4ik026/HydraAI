@@ -248,5 +248,65 @@ class ExistingRecoveryTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
 
 
+class ObservedCandleTests(unittest.TestCase):
+    def setUp(self):
+        import ast
+        source = Path(__file__).resolve().parents[1] / "guest_feed_reconnect.py"
+        tree = ast.parse(source.read_text(encoding="utf-8-sig"))
+        function = next(node for node in tree.body if isinstance(node, ast.FunctionDef)
+                        and node.name == "aggregate_observed_tick")
+        namespace = {}
+        exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
+        self.aggregate = namespace["aggregate_observed_tick"]
+
+    def tick(self, current, seconds, price="1.10000"):
+        from decimal import Decimal
+        return self.aggregate(current, BOUNDARY + timedelta(seconds=seconds), Decimal(price))
+
+    def test_first_partial_minute_is_not_saved(self):
+        current, closed, accepted = self.tick(None, 30)
+        self.assertTrue(accepted)
+        self.assertFalse(current["complete"])
+        current, closed, accepted = self.tick(current, 60)
+        self.assertIsNone(closed)
+        self.assertTrue(current["complete"])
+
+    def test_observed_next_minute_aggregates_ohlc(self):
+        current, _, _ = self.tick(None, 30)
+        current, _, _ = self.tick(current, 60)
+        current, _, _ = self.tick(current, 75, "1.10020")
+        current, _, _ = self.tick(current, 90, "1.09980")
+        current, _, _ = self.tick(current, 119, "1.10010")
+        current, closed, _ = self.tick(current, 120)
+        self.assertEqual([str(closed[k]) for k in ("open", "high", "low", "close")],
+                         ["1.10000", "1.10020", "1.09980", "1.10010"])
+
+    def test_gap_discards_previous_and_first_following_minute(self):
+        current, _, _ = self.tick(None, 0)
+        current, _, _ = self.tick(current, 60)
+        current, closed, _ = self.tick(current, 180)
+        self.assertIsNone(closed)
+        self.assertFalse(current["complete"])
+        current, closed, _ = self.tick(current, 240)
+        self.assertIsNone(closed)
+
+    def test_old_tick_cannot_replace_close(self):
+        current, _, _ = self.tick(None, 30)
+        current, _, _ = self.tick(current, 60)
+        current, _, _ = self.tick(current, 80, "1.10020")
+        current, closed, accepted = self.tick(current, 70, "1.09900")
+        self.assertFalse(accepted)
+        self.assertIsNone(closed)
+        self.assertEqual(str(current["close"]), "1.10020")
+        self.assertEqual(str(current["low"]), "1.10000")
+
+    def test_new_session_starts_without_pending_candle(self):
+        current, _, _ = self.tick(None, 0)
+        current, _, _ = self.tick(current, 60)
+        current, closed, _ = self.tick(None, 85)
+        self.assertIsNone(closed)
+        self.assertFalse(current["complete"])
+
+
 if __name__ == "__main__":
     unittest.main()
