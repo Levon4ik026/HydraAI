@@ -57,3 +57,38 @@ for row in rows:
 Path('research/results').mkdir(exist_ok=True)
 Path('research/results/wave5.json').write_text(json.dumps(dict(candles=n,first=str(t.iloc[0]),last=str(t.iloc[-1]),qualified_before_holdout=len(rows),exploratory_only=True,candidates=selected),indent=2))
 print(Path('research/results/wave5.json').read_text())
+
+
+# Frozen exploratory candidates; do not optimize on the reused holdout.
+specs=[('Z30','z14',-3,'lowvol',30),('B60','body',-3,'lowvol',60),('Z60','z14',-3,'lowvol',60),('B30','body',-3,'down',30),('R60','rsi14',10,'highvol',60),('M5','momentum10',-8,'all',5)]
+signals={}; report={}
+days=t.dt.floor('D'); trading_days=int(days[t.dt.dayofweek<5].nunique())
+for label,name,th,regime,k in specs:
+ v,_,mid=features[name]; m=v<=th if th<mid else v>=th
+ valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+ idx=np.flatnonzero(m&~m.shift(1,fill_value=False)&regimes[regime]&valid)
+ chosen=[]; last=-1
+ for i in idx:
+  if i>=last: chosen.append(int(i)); last=i+k
+ ix=np.array(chosen,dtype=int); signals[label]=(ix,k)
+ delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()
+ monthly={}
+ for month in t.iloc[ix].dt.strftime('%Y-%m').unique():
+  ids=ix[t.iloc[ix].dt.strftime('%Y-%m').to_numpy()==month]
+  monthly[month]=stats(delta[ids])
+ report[label]=dict(overall=stats(delta[ix]),inverse=stats(-delta[ix]),signals_per_day=len(ix)/max(1,trading_days),monthly=monthly,market_context=dict(vol_median=float(vol.iloc[ix].median()),trend_median=float(trend.iloc[ix].median()),hour_counts={str(a):int(b) for a,b in t.iloc[ix].dt.hour.value_counts().items()}))
+overlap={}
+for a,(ix,k) in signals.items():
+ for b,(jx,j) in signals.items():
+  if a>=b: continue
+  pos=np.searchsorted(jx,ix+k,side='left')-1
+  hit=(pos>=0)&(jx[np.maximum(pos,0)]+j>ix) if len(jx) else np.zeros(len(ix),dtype=bool)
+  overlap[a+'__'+b]=dict(exact=int(len(np.intersect1d(ix,jx))),a_overlapping_b=int(hit.sum()),a_count=len(ix),b_count=len(jx))
+events=sorted((int(i),label,k) for label,(ix,k) in signals.items() for i in ix)
+last=-1; accepted=[]; simultaneous=0
+for i,label,k in events:
+ if i<last: continue
+ accepted.append((i,label,k)); last=i+k
+audit=dict(exploratory_only=True,independent_new_data=False,trading_days=trading_days,candidates=report,overlap=overlap,portfolio=dict(raw_signals=len(events),accepted=len(accepted),accepted_per_day=len(accepted)/max(1,trading_days),tie_policy='alphabetical label; diagnostic only'))
+Path('research/results/wave5_audit.json').write_text(json.dumps(audit,indent=2))
+print(json.dumps(audit,indent=2))
