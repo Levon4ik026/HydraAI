@@ -130,3 +130,48 @@ complement.sort(key=lambda q:q['free_count'],reverse=True)
 out=dict(exploratory_only=True,independent_new_data=False,context=context,complementary_screen=complement,limitations=['existing production candidates not included','fixed historical bins are descriptive only','complementary screening does not establish independent performance'])
 Path('research/results/wave5_context.json').write_text(json.dumps(out,indent=2))
 print(json.dumps(dict(complementary_screen=complement,context_summary={k:{'win_medians':v['win_medians'],'loss_medians':v['loss_medians']} for k,v in context.items()}),indent=2))
+
+
+# Frozen complementary candidates: reused holdout, exploratory only.
+extra_specs=[('M30','momentum10',-5,'lowvol',30),('ZH5','z120',-3,'highvol',5),('ZL30','z30',-3,'lowvol',30)]
+all_signals=dict(signals)
+extra_report={}
+for label,name,th,regime,k in extra_specs:
+ v,_,mid=features[name]; m=v<=th if th<mid else v>=th
+ valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+ ix=np.flatnonzero(m&~m.shift(1,fill_value=False)&regimes[regime]&valid)
+ all_signals[label]=(ix,k)
+ delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()
+ busy=np.zeros(n,dtype=bool)
+ for i,_,d in accepted: busy[i:i+d]=True
+ prefix=np.r_[0,np.cumsum(busy)]
+ chosen=[]; last=-1
+ for i in ix:
+  if i>=last and prefix[i+k]==prefix[i]:
+   chosen.append(i); last=i+k
+ ids=np.array(chosen,dtype=int)
+ extra_report[label]=[stats(delta[ids[(ids>=a)&(ids+k<b)]]) for a,b in zip(cuts[:-1],cuts[1:])]
+# Compare portfolio using identical priority and raw entry signals for all nine.
+def portfolio_run(spec_list):
+ events=[]
+ for label,name,th,regime,k in spec_list:
+  v,_,mid=features[name]; m=v<=th if th<mid else v>=th
+  valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+  delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()
+  events.extend((int(i),label,k,float(delta[i])) for i in np.flatnonzero(m&~m.shift(1,fill_value=False)&regimes[regime]&valid))
+ result=[]
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1; outcomes=[]; counts={}
+  for i,label,k,d in sorted(events):
+   if i<a or i+k>=b or i<last: continue
+   last=i+k; outcomes.append(d); counts[label]=counts.get(label,0)+1
+  result.append(dict(stats=stats(np.array(outcomes)),per_day=len(outcomes)/max(1,days.iloc[a:b][t.iloc[a:b].dt.dayofweek<5].nunique()),counts=counts))
+ return result
+# Fixed candle-size thresholds, descriptive comparisons only.
+size_report={}
+for label,(ix,k) in signals.items():
+ delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()
+ size_report[label]={str(q):[stats(delta[ix[(ix>=a)&(ix+k<b)&(((h-l)/atr).iloc[ix].to_numpy()>=q)]]) for a,b in zip(cuts[:-1],cuts[1:])] for q in [2,3,4,5]}
+next_report=dict(exploratory_only=True,independent_new_data=False,extra_free_periods=extra_report,portfolio_six=portfolio_run(specs),portfolio_nine=portfolio_run(specs+extra_specs),size_filters=size_report,limitations=['reused holdout','alphabetical priority','existing production candidates excluded','size filters applied to previously selected entries, not a fresh execution simulation'])
+Path('research/results/wave5_followup.json').write_text(json.dumps(next_report,indent=2))
+print(json.dumps(next_report,indent=2))
