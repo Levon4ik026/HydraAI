@@ -245,3 +245,45 @@ ranked.sort(key=lambda q:(min(q['train']['wr'],q['validation']['wr']),q['free_co
 run7=dict(exploratory_only=True,independent_new_data=False,qualified=len(ranked),put_count=sum(q['direction']==-1 for q in ranked),candidates=ranked[:30],limitations=['reused holdout','free intervals defined by fixed baseline eight; conservative exclusion of future baseline overlaps, not live executable gating','production five excluded','no broker execution'])
 Path('research/results/wave5_run7.json').write_text(json.dumps(run7,indent=2))
 print(json.dumps(run7,indent=2))
+
+
+# Run 8: chronological portfolio, no future baseline occupancy gate.
+added=[q for q in ranked[:30] if q['holdout']['n']>=50 and q['holdout']['wr']>=.57]
+events8={}
+for label,name,th,regime,k in eight:
+ v,_,mid=features[name]; m=v<=th if th<mid else v>=th
+ events8[label]=(m&~m.shift(1,fill_value=False)&regimes[regime],k,1)
+for j,q in enumerate(added):
+ m=new_features[q['feature']][0 if q['trigger_side']==1 else 1]
+ events8['N%02d'%j]=(m&~m.shift(1,fill_value=False)&regimes[q['regime']],q['expiry'],q['direction'])
+raw={}
+for label,(m,k,d) in events8.items():
+ valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+ ix=np.flatnonzero(m&valid)
+ delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()*d
+ raw[label]=[(int(i),label,k,float(delta[i])) for i in ix]
+def sim8(labels,reverse=False):
+ priority={label:j for j,label in enumerate(sorted(labels,reverse=reverse))}
+ ev=sorted([e for label in labels for e in raw[label]],key=lambda e:(e[0],priority[e[1]]))
+ result=[]
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1; outcomes=[]; counts={}
+  for i,label,k,d in ev:
+   if i<a or i+k>=b or i<last: continue
+   last=i+k; outcomes.append(d); counts[label]=counts.get(label,0)+1
+  result.append(dict(stats=stats(np.array(outcomes)),per_day=len(outcomes)/max(1,days.iloc[a:b][t.iloc[a:b].dt.dayofweek<5].nunique()),counts=counts))
+ return result
+labels=list(raw); base_labels=[s[0] for s in eight]
+sets={label:set(e[0] for e in raw[label] if e[0]<cuts[2]) for label in labels}
+pairs=[]
+for j,a in enumerate(labels):
+ for b in labels[j+1:]:
+  overlap=len(sets[a]&sets[b]); ratio=overlap/max(1,min(len(sets[a]),len(sets[b])))
+  if ratio>=.5: pairs.append(dict(a=a,b=b,overlap=overlap,ratio=ratio))
+# Remove near-duplicate entries using development data only, retain baseline priority.
+kept=[]
+for label in labels:
+ if not any(len(sets[label]&sets[b])/max(1,min(len(sets[label]),len(sets[b])))>=.9 for b in kept): kept.append(label)
+run8=dict(exploratory_only=True,run=8,added=added,baseline=sim8(base_labels),all=sim8(labels),reverse_priority=sim8(labels,True),deduplicated=sim8(kept),kept=kept,overlaps=pairs,limitations=['reused holdout for prior selection','future gap eligibility assumed','production five excluded','no broker execution','duplicate threshold 90 percent chosen for exploration'])
+Path('research/results/wave5_run8.json').write_text(json.dumps(run8,indent=2))
+print(json.dumps(run8,indent=2))
