@@ -1400,3 +1400,60 @@ for row in front27:
 report30=dict(run=30,rows=rows30,limitations=['training context estimates frozen','selection on development only','frequency tradeoff explicitly reported','reused historical control','monthly replication and free interval search pending'])
 Path('research/results/context_gate_30.json').write_text(json.dumps(report30,indent=2))
 print(json.dumps(dict(run=30,rows=[{k:v for k,v in q.items() if k!='trials'} for q in rows30]),indent=2))
+
+
+# Stage 31: five-minute complementary signals, causal occupancy.
+base31=front27[0]['labels']
+busy31=np.zeros(n,dtype=bool)
+last31=-1
+for i,label,k,d in sorted([e for label in base31 for e in raw[label]],key=lambda e:(e[0],e[1])):
+ if i<last31: continue
+ busy31[i+1:i+k]=True
+ last31=i+k
+free31=~busy31
+monthly31={}
+for label in unique27:
+ groups={}
+ last=-1
+ for i,_,k,d in raw[label]:
+  if i<last: continue
+  last=i+k
+  groups.setdefault(str(month19[i]),[]).append(d)
+ monthly31[label]={m:stats(np.array(v)) for m,v in groups.items()}
+# New feature family: short candle geometry and path transitions.
+features31={}
+for p in [2,3,4,6,9,12,18,24]:
+ span=(h-l).replace(0,np.nan)
+ signed=(c-o)/span
+ features31['geometry_'+str(p)]=signed.rolling(p).mean()
+ features31['geometry_shift_'+str(p)]=signed.rolling(p).mean()-signed.rolling(p).mean().shift(p)
+ features31['close_rank_'+str(p)]=(c-l.rolling(p).min())/(h.rolling(p).max()-l.rolling(p).min()).replace(0,np.nan)
+ features31['range_dispersion_'+str(p)]=span.rolling(p).std()/atr
+ features31['gap_pressure_'+str(p)]=(o-c.shift(1)).rolling(p).sum()/atr
+ features31['reversal_rate_'+str(p)]=(r*r.shift(1)<0).rolling(p).mean()
+rows31=[]; tested31=0
+for state in sorted(set(state10)):
+ state_mask=(state10==state).to_numpy()
+ for name,series in features31.items():
+  v=series.to_numpy()
+  train=v[:cuts[1]][(state_mask&free31)[:cuts[1]]]
+  train=train[np.isfinite(train)]
+  if len(train)<100: continue
+  for threshold in np.unique(np.quantile(train,[.05,.1,.2,.8,.9,.95])):
+   for side in [-1,1]:
+    mask=state_mask&np.isfinite(v)&(v<=threshold if side<0 else v>=threshold)&valid11[5].to_numpy()
+    ix=np.flatnonzero(mask)
+    for direction in [-1,1]:
+     tested31+=1
+     key='NEW31'
+     raw[key]=[(int(i),key,5,float(delta11[5][i]*direction)) for i in ix if free31[i]]
+     p=sim8([key])
+     if min(p[0]['stats']['n']/100,p[1]['stats']['n']/50)<1 or min(p[0]['stats']['wr'],p[1]['stats']['wr'])<.57: continue
+     # Actual portfolio replay uses unrestricted signals; no retrospective occupancy gate.
+     raw[key]=[(int(i),key,5,float(delta11[5][i]*direction)) for i in ix]
+     combined=sim8(base31+[key])
+     rows31.append(dict(state=str(state),feature=name,threshold=float(threshold),side=side,direction=direction,free_metrics=p,combined=combined,passed=p[2]['stats']['n']>=50 and p[2]['stats']['wr']>=.57))
+raw.pop('NEW31',None)
+report31=dict(run=31,tested=tested31,qualified=len(rows31),passed=sum(q['passed'] for q in rows31),rows=rows31,monthly=monthly31,limitations=['free interval screening uses baseline occupancy; combined replay is unrestricted','historical control reused','five minute features use closed candle data','standalone checkpoint loader pending'])
+Path('research/results/complementary_31.json').write_text(json.dumps(report31,indent=2))
+print(json.dumps(dict(run=31,tested=tested31,qualified=len(rows31),passed=sum(q['passed'] for q in rows31),rows=sorted(rows31,key=lambda q:min(q['free_metrics'][j]['stats']['wr'] for j in [0,1]),reverse=True)[:30]),indent=2))
