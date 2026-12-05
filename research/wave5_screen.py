@@ -897,3 +897,69 @@ rank19.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report19=dict(run=19,tested=tested19,feature_count=len(features19),qualified=len(rank19),candidates=rank19,archive_count=len(archive19),limitations=['monthly statistics descriptive','M1 multi-horizon proxies not separate timeframe candles','reused holdout','occupancy against seven only','production five excluded','no broker execution'])
 Path('research/results/wave5_run19.json').write_text(json.dumps(report19,indent=2))
 print(json.dumps(dict(report19,candidates=[{k:v for k,v in q.items() if k!='monthly'} for q in rank19]),indent=2))
+
+
+# Run 20: causal volatility transitions and directional persistence.
+archive20=archive19+[dict(definition=q,reasons=['holdout_gate_failed']) for q in rank19 if q['holdout']['n']<50 or q['holdout']['wr']<.57]
+Path('research/results/wave5_archive20.json').write_text(json.dumps(archive20,indent=2))
+features20={}
+for p in [5,10,20,40,80,120]:
+ features20['vol_accel%d'%p]=(vol-vol.shift(p))-(vol.shift(p)-vol.shift(2*p))
+ features20['return_autocorr%d'%p]=r.rolling(p).corr(r.shift(1))
+ features20['positive_tail%d'%p]=r.clip(lower=0).rolling(p).max()/atr
+ features20['negative_tail%d'%p]=(-r.clip(upper=0)).rolling(p).max()/atr
+ features20['direction_persistence%d'%p]=(np.sign(r)==np.sign(r.shift(1))).rolling(p).mean()
+ features20['close_location%d'%p]=((c-l)/(h-l).replace(0,np.nan)).rolling(p).mean()
+ features20['trend_stability%d'%p]=trend.rolling(p).std()
+ features20['vol_stability%d'%p]=vol.rolling(p).std()
+rank20=[]; tested20=0
+for state in eligible10:
+ for k in [5,30,60]:
+  valid=valid11[k].to_numpy()&(state10==state).to_numpy()
+  train_mask=valid&(np.arange(n)+k<cuts[1])
+  future=((c.shift(-k)-o.shift(-1))/atr).to_numpy()
+  for direction in [1,-1]:
+   strong=train_mask&(future*direction>=1.5)
+   if strong.sum()<100: continue
+   proposals=[]
+   for name,v in features20.items():
+    arr=v.to_numpy(); ref=arr[train_mask&np.isfinite(arr)]
+    if len(ref)<100: continue
+    best=None
+    for quant in [.1,.2,.3,.7,.8,.9]:
+     threshold=float(np.quantile(ref,quant)); side=-1 if quant<.5 else 1
+     mask=arr<=threshold if side==-1 else arr>=threshold
+     if mask[train_mask].mean()>.95: continue
+     enrichment=float(mask[strong].mean()-mask[train_mask].mean())
+     if enrichment>0 and (best is None or enrichment>best[0]): best=(enrichment,name,threshold,side)
+    if best is not None: proposals.append(best)
+   proposals.sort(reverse=True)
+   top=proposals[:18]
+   masks=[features20[q[1]].to_numpy()<=q[2] if q[3]==-1 else features20[q[1]].to_numpy()>=q[2] for q in top]
+   for size in [1,2]:
+    for rule in combinations(range(len(top)),size):
+     tested20+=1
+     mask=masks[rule[0]].copy()
+     for j in rule[1:]: mask &= masks[j]
+     edge=mask&~np.r_[False,mask[:-1]]
+     ix=np.flatnonzero(edge&valid)
+     parts=[]; indices=[]
+     for a,b in zip(cuts[:-1],cuts[1:]):
+      chosen=[]; last=-1
+      for i in ix[(ix>=a)&(ix+k<b)]:
+       if i>=last: chosen.append(i); last=i+k
+      chosen=np.array(chosen,dtype=int)
+      indices.append(chosen)
+      parts.append(delta11[k][chosen]*direction)
+     tr,va=map(stats,parts[:2])
+     if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+      monthly=[]
+      for split in range(3):
+       for month in np.unique(month19[indices[split]]):
+        st=stats(parts[split][month19[indices[split]]==month])
+        monthly.append(dict(split=split,month=month,**st))
+      rank20.append(dict(state=state,expiry=k,direction=direction,rule=[dict(feature=top[j][1],threshold=top[j][2],side=top[j][3]) for j in rule],train=tr,validation=va,holdout=stats(parts[2]),monthly=monthly,baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank20.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report20=dict(run=20,tested=tested20,feature_count=len(features20),qualified=len(rank20),candidates=rank20,archive_count=len(archive20),limitations=['monthly statistics descriptive','reused holdout','occupancy against seven only','production five excluded','no broker execution'])
+Path('research/results/wave5_run20.json').write_text(json.dumps(report20,indent=2))
+print(json.dumps(dict(report20,candidates=[{k:v for k,v in q.items() if k!='monthly'} for q in rank20]),indent=2))
