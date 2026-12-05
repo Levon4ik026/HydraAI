@@ -1091,3 +1091,50 @@ combined23=ids23+reserve22
 report23=dict(run=23,engine_sha="53f0b88f670bbed5678624005b0a49c945f12fe8",individual={label:sim8([label]) for label in ids23},production=sim8(ids23),research=sim8(reserve22),combined=sim8(combined23),leave_one_out={label:sim8([a for a in combined23 if a!=label]) for label in ids23},limitations=['historical replay only','same reused holdout','weekday and future continuity filter shared with research','production risk gates and broker execution not simulated','no candidate disabled'])
 Path('research/results/deep_audit_02.json').write_text(json.dumps(report23,indent=2))
 print(json.dumps(report23,indent=2))
+
+
+# Deep audit 3: diagnose production eligibility and screen inverted/contextual variants.
+from collections import Counter
+diagnostic24={}
+for label in ids23:
+ ss=[s for s in signals23 if s.candidate_id==label]
+ rejected=Counter()
+ for s in ss:
+  j=index23.get(pd.Timestamp(s.entry_time))
+  if j is None or j<1: rejected['missing_entry']+=1; continue
+  i=j-1; k=s.expiry_minutes
+  if i+k>=n: rejected['end_of_data']+=1
+  elif (t.iloc[i+k]-t.iloc[i]).total_seconds()!=k*60: rejected['gap']+=1
+  elif t.iloc[i].dayofweek>=5 or t.iloc[i+k].dayofweek>=5: rejected['weekend']+=1
+ diagnostic24[label]=dict(engine_signals=len(ss),eligible=len(raw[label]),rejected=dict(rejected))
+variants24=[]; tested24=0
+# Fit thresholds on training only; evaluate validation before inspecting historical control.
+for label in ids23:
+ events=raw[label]
+ if not events: continue
+ ix=np.array([e[0] for e in events],dtype=int)
+ trainmask=ix<cuts[1]
+ filters=[('unfiltered',np.ones(len(ix),dtype=bool))]
+ for name,v in features15.items():
+  values=v.to_numpy()[ix]
+  finite=values[trainmask & np.isfinite(values)]
+  if len(finite)<30: continue
+  for q in [.2,.4,.6,.8]:
+   threshold=float(np.quantile(finite,q))
+   for side in [-1,1]:
+    filters.append((f'{name}:{side}:{threshold:.12g}',values<=threshold if side<0 else values>=threshold))
+ for state in state10.unique():
+  filters.append(('state:'+state,(state10.iloc[ix]==state).to_numpy()))
+ for direction in [1,-1]:
+  for rule,mask in filters:
+   tested24+=1
+   key='variant24'
+   raw[key]=[(i,key,k,d*direction) for (i,_,k,d),keep in zip(events,mask) if keep]
+   p=sim8([key]); a,b,z=[v['stats'] for v in p]
+   if a['n']>=50 and b['n']>=25 and a['wr']>=.57 and b['wr']>=.57:
+    variants24.append(dict(candidate=label,inverted=direction==-1,rule=rule,train=a,validation=b,holdout=z,passed=z['n']>=25 and z['wr']>=.57))
+raw.pop('variant24',None)
+variants24.sort(key=lambda q:(min(q['train']['wr'],q['validation']['wr']),q['validation']['n']),reverse=True)
+report24=dict(run=24,diagnostics=diagnostic24,tested=tested24,qualified=len(variants24),passed=[q for q in variants24 if q['passed']],top=variants24[:15],limitations=['exploratory reused control','single filters only','lower sample gates for legacy diagnostics not admission','no live changes'])
+Path('research/results/deep_audit_03.json').write_text(json.dumps(report24,indent=2))
+print(json.dumps(report24,indent=2))
