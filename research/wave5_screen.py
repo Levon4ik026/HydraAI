@@ -331,3 +331,50 @@ report9=dict(run=9,exploratory_only=True,baseline=base9,audit=audit9,active=acti
 Path('research/results/wave5_run9.json').write_text(json.dumps(report9,indent=2))
 Path('research/results/wave5_archive9.json').write_text(json.dumps(archive9,indent=2))
 print(json.dumps(report9,indent=2))
+
+
+# Run 10: coverage-directed discovery, causal state gates, development-only ranking.
+state10=pd.Series(np.select([trend<-2,trend>2],['down','up'],default='flat'))+'_'+pd.Series(np.select([vol<.8,vol>1.2],['low','high'],default='normal'))
+busy10=np.zeros(n,dtype=bool); last10=-1
+for i,label,k,d in sorted(e for label in active9 for e in raw[label]):
+ if i>=last10:
+  busy10[i:i+k]=True; last10=i+k
+coverage10={}
+for state in sorted(state10.unique()):
+ mask=(state10==state).to_numpy() & (np.arange(n)<cuts[2]) & (t.dt.dayofweek<5).to_numpy() & trend.notna().to_numpy() & vol.notna().to_numpy()
+ coverage10[state]=dict(minutes=int(mask.sum()),occupied=float(busy10[mask].mean()) if mask.any() else 1)
+eligible10=[s for s,q in coverage10.items() if q['minutes']>=1000 and q['occupied']<=.15]
+patterns10={}
+for p in [10,20,60,120]:
+ hi=h.shift(1).rolling(p).max(); lo=l.shift(1).rolling(p).min()
+ width=(hi-lo)/atr
+ patterns10['false_up_'+str(p)]=(h>hi)&(c<hi)&(c<o)
+ patterns10['false_down_'+str(p)]=(l<lo)&(c>lo)&(c>o)
+ patterns10['squeeze_up_'+str(p)]=(width<4)&(c>hi)
+ patterns10['squeeze_down_'+str(p)]=(width<4)&(c<lo)
+ patterns10['pullback_up_'+str(p)]=(trend>2)&(c>c.rolling(p).mean())&(c.shift(1)<=c.rolling(p).mean().shift(1))
+ patterns10['pullback_down_'+str(p)]=(trend<-2)&(c<c.rolling(p).mean())&(c.shift(1)>=c.rolling(p).mean().shift(1))
+ patterns10['upper_reject_'+str(p)]=((h-c)/atr>1)&(h>=hi)
+ patterns10['lower_reject_'+str(p)]=((c-l)/atr>1)&(l<=lo)
+rank10=[]
+for name,m in patterns10.items():
+ edge=m&~m.shift(1,fill_value=False)
+ for state in eligible10:
+  for k in [5,30,60]:
+   valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+   ix=np.flatnonzero(edge&(state10==state)&valid)
+   delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()
+   parts=[]
+   for a,b in zip(cuts[:-1],cuts[1:]):
+    chosen=[]; last=-1
+    for i in ix[(ix>=a)&(ix+k<b)]:
+     if i>=last: chosen.append(i); last=i+k
+    parts.append(delta[np.array(chosen,dtype=int)])
+   for direction in [1,-1]:
+    tr,va=[stats(p*direction) for p in parts[:2]]
+    if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+     rank10.append(dict(pattern=name,state=state,expiry=k,direction=direction,train=tr,validation=va,holdout=stats(parts[2]*direction),baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank10.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report10=dict(run=10,coverage=coverage10,eligible_states=eligible10,qualified=len(rank10),candidates=rank10,limitations=['coverage cutoff 15 percent exploratory','state selection and ranking development only','historical holdout reused','production five excluded','no broker execution'])
+Path('research/results/wave5_run10.json').write_text(json.dumps(report10,indent=2))
+print(json.dumps(report10,indent=2))
