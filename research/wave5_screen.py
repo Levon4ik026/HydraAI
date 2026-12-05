@@ -1175,3 +1175,49 @@ report25=dict(run=25,tested=tested25,features=len(features25),qualified=len(resu
 Path('research/results/deep_audit_04.json').write_text(json.dumps(report25,indent=2))
 Path('research/results/deep_audit_04_variants.json').write_text(json.dumps(results25,indent=2))
 print(json.dumps(report25,indent=2))
+
+
+# Deep audit 5: threshold sensitivity and bounded pair screening, train/validation selection only.
+from itertools import combinations
+def assess26(label, rules):
+ events=raw[label]; ix=np.array([e[0] for e in events],dtype=int)
+ mask=np.ones(len(ix),dtype=bool)
+ for name,side,threshold in rules:
+  v=features25[name].to_numpy()[ix]
+  mask &= v<=threshold if side<0 else v>=threshold
+ raw['variant26']=[(i,'variant26',k,d) for (i,_,k,d),keep in zip(events,mask) if keep]
+ return [v['stats'] for v in sim8(['variant26'])]
+def score26(p):
+ return min(p[0]['wr'],p[1]['wr'])
+def gate26(p):
+ return p[0]['n']>=50 and p[1]['n']>=25 and score26(p)>=.57
+report_rows26=[]; tested26=0
+for label in reserve22:
+ pool=[q for q in results25 if q['candidate']==label]
+ pool.sort(key=lambda q:(min(q['train']['wr'],q['validation']['wr']),q['validation']['n']),reverse=True)
+ selected=[]; names=set()
+ for q in pool:
+  if q['feature'] in names: continue
+  names.add(q['feature']); selected.append((q['feature'],q['side'],q['threshold']))
+  if len(selected)>=12: break
+ ix=np.array([e[0] for e in raw[label] if e[0]<cuts[1]],dtype=int)
+ candidates=[]
+ for rules in [(r,) for r in selected]+list(combinations(selected,2)):
+  p=assess26(label,rules); tested26+=1
+  if not gate26(p): continue
+  neighbors=[]
+  for j,(name,side,threshold) in enumerate(rules):
+   v=features25[name].to_numpy()[ix]; v=v[np.isfinite(v)]
+   step=float(np.quantile(v,.75)-np.quantile(v,.25))*.1
+   if step<=0: continue
+   for sign in [-1,1]:
+    changed=list(rules); changed[j]=(name,side,threshold+sign*step)
+    neighbors.append(assess26(label,changed)); tested26+=1
+  robust=bool(neighbors) and all(gate26(a) and score26(a)>=score26(p)-.05 for a in neighbors)
+  candidates.append(dict(rules=rules,train=p[0],validation=p[1],holdout=p[2],robust=robust,neighbors=len(neighbors),worst_neighbor_score=min([score26(a) for a in neighbors],default=0)))
+ candidates.sort(key=lambda q:(q['robust'],min(q['train']['wr'],q['validation']['wr']),q['validation']['n']),reverse=True)
+ report_rows26.append(dict(candidate=label,qualified=len(candidates),robust=sum(q['robust'] for q in candidates),top=candidates[:3]))
+raw.pop('variant26',None)
+report26=dict(run=26,tested=tested26,profiles=report_rows26,limitations=['reused historical control','top twelve distinct features per candidate selected without holdout ranking','threshold perturbation 10 percent of training IQR','reduced diagnostic sample gates','no independent confirmation'])
+Path('research/results/deep_audit_05.json').write_text(json.dumps(report26,indent=2))
+print(json.dumps(report26,indent=2))
