@@ -200,3 +200,48 @@ def simulate_filtered(spec_list, filters):
 sixth=dict(exploratory_only=True,independent_new_data=False,excluded=['M30'],baseline_eight=simulate_filtered(eight,{}),b60_filter4=simulate_filtered(eight,{'B60':4}),individual_filters={s[0]:{str(q):simulate_filtered([s],{s[0]:q}) for q in [2,3,4,5]} for s in eight},limitations=['reused holdout','alphabetical priority','production candidates excluded','no broker execution'])
 Path('research/results/wave5_run6.json').write_text(json.dumps(sixth,indent=2))
 print(json.dumps(sixth,indent=2))
+
+
+# Run 7: directional continuation and complementary PUT screening.
+# Rank exclusively on training and validation; old holdout remains exploratory.
+base_busy=np.zeros(n,dtype=bool)
+base_events=[]
+for label,name,th,regime,k in eight:
+ v,_,mid=features[name]; m=v<=th if th<mid else v>=th
+ valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+ base_events.extend((int(i),label,k) for i in np.flatnonzero(m&~m.shift(1,fill_value=False)&regimes[regime]&valid))
+last=-1
+for i,label,k in sorted(base_events):
+ if i>=last:
+  base_busy[i:i+k]=True; last=i+k
+prefix=np.r_[0,np.cumsum(base_busy)]
+new_features={}
+for p in [5,10,20,60,120]:
+ new_features['breakout'+str(p)]=((c>h.shift(1).rolling(p).max()),(c<l.shift(1).rolling(p).min()))
+ new_features['impulse'+str(p)]=((c.diff(p)/atr>=3),(c.diff(p)/atr<=-3))
+for p in [5,15,30]:
+ fast=c.rolling(p).mean(); slow=c.rolling(120).mean()
+ new_features['cross'+str(p)]=((fast>slow)&(fast.shift(1)<=slow.shift(1)),(fast<slow)&(fast.shift(1)>=slow.shift(1)))
+ranked=[]
+for name,(up,dn) in new_features.items():
+ for side,mask in [(1,up),(-1,dn)]:
+  for direction in [side,-side]:
+   for regime,gate in regimes.items():
+    for k in [5,30,60]:
+     valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+     idx=np.flatnonzero(mask&~mask.shift(1,fill_value=False)&gate&valid)
+     delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()*direction
+     parts=[]
+     for a,b in zip(cuts[:-1],cuts[1:]):
+      chosen=[]; last=-1
+      for i in idx[(idx>=a)&(idx+k<b)]:
+       if i>=last and prefix[i+k]==prefix[i]:
+        chosen.append(i); last=i+k
+      parts.append(np.array(chosen,dtype=int))
+     tr,va=[stats(delta[ix]) for ix in parts[:2]]
+     if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+      ranked.append(dict(feature=name,trigger_side=side,direction=direction,regime=regime,expiry=k,train=tr,validation=va,holdout=stats(delta[parts[2]]),free_count=tr['n']+va['n']))
+ranked.sort(key=lambda q:(min(q['train']['wr'],q['validation']['wr']),q['free_count']),reverse=True)
+run7=dict(exploratory_only=True,independent_new_data=False,qualified=len(ranked),put_count=sum(q['direction']==-1 for q in ranked),candidates=ranked[:30],limitations=['reused holdout','free intervals defined by fixed baseline eight; conservative exclusion of future baseline overlaps, not live executable gating','production five excluded','no broker execution'])
+Path('research/results/wave5_run7.json').write_text(json.dumps(run7,indent=2))
+print(json.dumps(run7,indent=2))
