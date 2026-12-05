@@ -287,3 +287,47 @@ for label in labels:
 run8=dict(exploratory_only=True,run=8,added=added,baseline=sim8(base_labels),all=sim8(labels),reverse_priority=sim8(labels,True),deduplicated=sim8(kept),kept=kept,overlaps=pairs,limitations=['reused holdout for prior selection','future gap eligibility assumed','production five excluded','no broker execution','duplicate threshold 90 percent chosen for exploration'])
 Path('research/results/wave5_run8.json').write_text(json.dumps(run8,indent=2))
 print(json.dumps(run8,indent=2))
+
+
+# Run 9: marginal portfolio quality, development-only selection.
+def metrics9(parts):
+ n9=sum(p['stats']['n'] for p in parts)
+ return dict(n=n9,wr=sum(p['stats']['wins'] for p in parts)/max(1,n9),expectancy=sum(p['stats']['expectancy']*p['stats']['n'] for p in parts)/max(1,n9),drawdown=max(p['stats']['drawdown'] for p in parts),loss_streak=max(p['stats']['loss_streak'] for p in parts))
+def compare9(before,after):
+ reasons=[]
+ for i in [0,1]:
+  a,b=before[i]['stats'],after[i]['stats']
+  for key in ['wr','expectancy']:
+   if b[key]+1e-12<a[key]: reasons.append('split%d_%s_decreased'%(i,key))
+  for key in ['drawdown','loss_streak']:
+   if b[key]>a[key]+1e-9: reasons.append('split%d_%s_increased'%(i,key))
+ return reasons
+base9=sim8(base_labels)
+audit9=[]
+for label in labels:
+ isbase=label in base_labels
+ trial=[l for l in base_labels if l!=label] if isbase else base_labels+[label]
+ result=sim8(trial)
+ reasons=compare9(result,base9) if isbase else compare9(base9,result)
+ audit9.append(dict(label=label,baseline_member=isbase,individual=sim8([label]),trial=result,reasons=reasons))
+# Greedy additions, require no deterioration on either development split.
+active9=list(base_labels)
+archive9=[]
+for label in [l for l in labels if l not in base_labels]:
+ before=sim8(active9); after=sim8(active9+[label])
+ reasons=compare9(before,after)
+ if sum(p['stats']['n'] for p in after[:2])<=sum(p['stats']['n'] for p in before[:2]): reasons.append('no_frequency_gain')
+ if reasons: archive9.append(dict(label=label,reasons=reasons,individual=sim8([label]),trial=after))
+ else: active9.append(label)
+# Remove baseline members only when removal improves or preserves quality on both development splits.
+for label in list(base_labels):
+ before=sim8(active9); trial=[l for l in active9 if l!=label]; after=sim8(trial)
+ if not compare9(before,after) and (sum(p['stats']['n'] for p in after[:2])>=sum(p['stats']['n'] for p in before[:2]) or metrics9(after[:2])['wr']>metrics9(before[:2])['wr']):
+  archive9.append(dict(label=label,reasons=['removal_preserves_or_improves_development_quality'],individual=sim8([label]),trial=after)); active9=trial
+definitions9={s[0]:dict(feature=s[1],threshold=s[2],regime=s[3],expiry=s[4],direction=1) for s in eight}
+definitions9.update({'N%02d'%j:q for j,q in enumerate(added)})
+for item in archive9: item['definition']=definitions9[item['label']]
+report9=dict(run=9,exploratory_only=True,baseline=base9,audit=audit9,active=active9,final=sim8(active9),archive=archive9,definitions=definitions9,limitations=['strict no deterioration on both development splits including drawdown and streak','alphabetical priority and greedy order','reused historical holdout','production five excluded','no broker execution'])
+Path('research/results/wave5_run9.json').write_text(json.dumps(report9,indent=2))
+Path('research/results/wave5_archive9.json').write_text(json.dumps(archive9,indent=2))
+print(json.dumps(report9,indent=2))
