@@ -1138,3 +1138,40 @@ variants24.sort(key=lambda q:(min(q['train']['wr'],q['validation']['wr']),q['val
 report24=dict(run=24,diagnostics=diagnostic24,tested=tested24,qualified=len(variants24),passed=[q for q in variants24 if q['passed']],top=variants24[:15],limitations=['exploratory reused control','single filters only','lower sample gates for legacy diagnostics not admission','no live changes'])
 Path('research/results/deep_audit_03.json').write_text(json.dumps(report24,indent=2))
 print(json.dumps(report24,indent=2))
+
+
+# Deep audit 4: individual contextual screening of all 30 frozen research candidates.
+features25=dict(features15)
+for collection in [features19,features20,features21]: features25.update(collection)
+results25=[]; tested25=0; profiles25={}
+for label in reserve22:
+ events=raw[label]; ix=np.array([e[0] for e in events],dtype=int)
+ trainmask=ix<cuts[1]
+ filters=[]
+ for name,v in features25.items():
+  values=v.to_numpy()[ix]; finite=values[trainmask & np.isfinite(values)]
+  if len(finite)<50: continue
+  for q in [.2,.4,.6,.8]:
+   threshold=float(np.quantile(finite,q))
+   for side in [-1,1]:
+    mask=values<=threshold if side<0 else values>=threshold
+    filters.append((name,side,threshold,mask))
+ base=sim8([label]); candidates=[]
+ seen=set()
+ for name,side,threshold,mask in filters:
+  signature=np.packbits(mask).tobytes()
+  if signature in seen: continue
+  seen.add(signature); tested25+=1
+  key='variant25'
+  raw[key]=[(i,key,k,d) for (i,_,k,d),keep in zip(events,mask) if keep]
+  p=sim8([key]); a,b,z=[v['stats'] for v in p]
+  if a['n']>=50 and b['n']>=25 and a['wr']>=max(.57,base[0]['stats']['wr']) and b['wr']>=max(.57,base[1]['stats']['wr']):
+   candidates.append(dict(candidate=label,feature=name,side=side,threshold=threshold,train=a,validation=b,holdout=z,passed=z['n']>=25 and z['wr']>=.57))
+ candidates.sort(key=lambda q:(min(q['train']['wr'],q['validation']['wr']),q['validation']['n']),reverse=True)
+ results25.extend(candidates)
+ profiles25[label]=dict(base=[v['stats'] for v in base],qualified=len(candidates),passed=sum(q['passed'] for q in candidates),top=candidates[:3])
+raw.pop('variant25',None)
+report25=dict(run=25,tested=tested25,features=len(features25),qualified=len(results25),passed=sum(q['passed'] for q in results25),profiles=profiles25,limitations=['historical exploratory control reused','thresholds fit on train only','single contextual filters','reduced sample gates diagnostic only','no live changes'])
+Path('research/results/deep_audit_04.json').write_text(json.dumps(report25,indent=2))
+Path('research/results/deep_audit_04_variants.json').write_text(json.dumps(results25,indent=2))
+print(json.dumps(report25,indent=2))
