@@ -175,3 +175,28 @@ for label,(ix,k) in signals.items():
 next_report=dict(exploratory_only=True,independent_new_data=False,extra_free_periods=extra_report,portfolio_six=portfolio_run(specs),portfolio_nine=portfolio_run(specs+extra_specs),size_filters=size_report,limitations=['reused holdout','alphabetical priority','existing production candidates excluded','size filters applied to previously selected entries, not a fresh execution simulation'])
 Path('research/results/wave5_followup.json').write_text(json.dumps(next_report,indent=2))
 print(json.dumps(next_report,indent=2))
+
+
+# Sixth exploratory run: remove failed M30; compare fresh entry simulations.
+eight=specs+[s for s in extra_specs if s[0]!='M30']
+def simulate_filtered(spec_list, filters):
+ events=[]
+ for label,name,th,regime,k in spec_list:
+  v,_,mid=features[name]; m=v<=th if th<mid else v>=th
+  valid=((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5)
+  gate=m&~m.shift(1,fill_value=False)&regimes[regime]&valid
+  if label in filters: gate=gate&((h-l)/atr>=filters[label])
+  delta=np.sign(c.shift(-k)-o.shift(-1)).to_numpy()
+  events.extend((int(i),label,k,float(delta[i])) for i in np.flatnonzero(gate))
+ events.sort()
+ result=[]
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1; outcomes=[]; counts={}
+  for i,label,k,d in events:
+   if i<a or i+k>=b or i<last: continue
+   last=i+k; outcomes.append(d); counts[label]=counts.get(label,0)+1
+  result.append(dict(stats=stats(np.array(outcomes)),per_day=len(outcomes)/max(1,days.iloc[a:b][t.iloc[a:b].dt.dayofweek<5].nunique()),counts=counts))
+ return result
+sixth=dict(exploratory_only=True,independent_new_data=False,excluded=['M30'],baseline_eight=simulate_filtered(eight,{}),b60_filter4=simulate_filtered(eight,{'B60':4}),individual_filters={s[0]:{str(q):simulate_filtered([s],{s[0]:q}) for q in [2,3,4,5]} for s in eight},limitations=['reused holdout','alphabetical priority','production candidates excluded','no broker execution'])
+Path('research/results/wave5_run6.json').write_text(json.dumps(sixth,indent=2))
+print(json.dumps(sixth,indent=2))
