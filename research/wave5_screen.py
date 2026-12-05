@@ -1457,3 +1457,48 @@ raw.pop('NEW31',None)
 report31=dict(run=31,tested=tested31,qualified=len(rows31),passed=sum(q['passed'] for q in rows31),rows=rows31,monthly=monthly31,limitations=['free interval screening uses baseline occupancy; combined replay is unrestricted','historical control reused','five minute features use closed candle data','standalone checkpoint loader pending'])
 Path('research/results/complementary_31.json').write_text(json.dumps(report31,indent=2))
 print(json.dumps(dict(run=31,tested=tested31,qualified=len(rows31),passed=sum(q['passed'] for q in rows31),rows=sorted(rows31,key=lambda q:min(q['free_metrics'][j]['stats']['wr'] for j in [0,1]),reverse=True)[:30]),indent=2))
+
+
+# Stage 32: training-only event enrichment and paired sequence rules.
+from itertools import combinations
+features32=dict(features31)
+for p in [3,5,8,13,21]:
+ features32['state_switch_'+str(p)]=(state10!=state10.shift(1)).rolling(p).sum()
+ features32['trend_transition_'+str(p)]=trend-trend.shift(p)
+ features32['vol_transition_'+str(p)]=vol-vol.shift(p)
+ features32['path_turn_'+str(p)]=(c-c.shift(p))*(c.shift(p)-c.shift(2*p))/atr.pow(2)
+move32=((c.shift(-5)-o.shift(-1))/atr).to_numpy()
+rows32=[]; tested32=0
+for state in sorted(set(state10)):
+ base=(state10==state).to_numpy()&valid11[5].to_numpy()
+ dev=base&free31&(np.arange(n)<cuts[1]-5)
+ for direction in [-1,1]:
+  target=direction*move32>=1.5
+  if (dev&target).sum()<50: continue
+  rules=[]
+  for name,series in features32.items():
+   v=series.to_numpy(); sample=v[dev&np.isfinite(v)]
+   if len(sample)<100: continue
+   for q in [.1,.2,.8,.9]:
+    threshold=float(np.quantile(sample,q)); side=-1 if q<.5 else 1
+    mask=np.isfinite(v)&(v<=threshold if side<0 else v>=threshold)
+    m=dev&mask
+    if m.sum()<100: continue
+    rules.append((float(target[m].mean()),name,side,threshold,mask))
+  rules.sort(key=lambda z:z[0],reverse=True)
+  top=rules[:16]
+  for pair in [(z,) for z in top]+list(combinations(top,2)):
+   if len({z[1] for z in pair})!=len(pair): continue
+   mask=base.copy()
+   for z in pair: mask &= z[4]
+   ix=np.flatnonzero(mask); key='NEW32'; tested32+=1
+   raw[key]=[(int(i),key,5,float(delta11[5][i]*direction)) for i in ix if free31[i]]
+   p=sim8([key])
+   if p[0]['stats']['n']<100 or p[1]['stats']['n']<50 or min(p[j]['stats']['wr'] for j in [0,1])<.57: continue
+   raw[key]=[(int(i),key,5,float(delta11[5][i]*direction)) for i in ix]
+   combined=sim8(base31+[key])
+   rows32.append(dict(state=str(state),direction=direction,rules=[list(z[1:4]) for z in pair],free_metrics=p,combined=combined,passed=p[2]['stats']['n']>=50 and p[2]['stats']['wr']>=.57))
+raw.pop('NEW32',None)
+report32=dict(run=32,tested=tested32,qualified=len(rows32),passed=sum(q['passed'] for q in rows32),rows=rows32,limitations=['future movement used only for training enrichment','historical control reused','baseline free intervals used for screening only','combined replay unrestricted'])
+Path('research/results/sequence_32.json').write_text(json.dumps(report32,indent=2))
+print(json.dumps(dict(run=32,tested=tested32,qualified=len(rows32),passed=sum(q['passed'] for q in rows32),rows=rows32[:30]),indent=2))
