@@ -1276,3 +1276,49 @@ for floor in [.57,.60,.63,.66,.69]:
 report27=dict(run=27,pool=len(pool27),unique=len(unique27),duplicates=duplicates27,baseline=metrics27(reserve22),frontier=front27,mapping=mapping27,limitations=['greedy search not global optimum','alphabetical simultaneous signal priority','historical control reused','future gap eligibility retained','no broker execution or live changes'])
 Path('research/results/deep_audit_06.json').write_text(json.dumps(report27,indent=2))
 print(json.dumps({k:v for k,v in report27.items() if k!='mapping'},indent=2))
+
+
+# Deep audit 7: causal priority policies and development-only pruning.
+scores28={}
+for label in unique27:
+ p=sim8([label])[0]['stats']
+ scores28[label]=(p['wins']+10)/(p['n']+20)
+def replay28(labels,policy):
+ ev=[e for label in labels for e in raw[label]]
+ def priority(e):
+  i,label,k,d=e
+  if policy=='short': return (k,-scores28[label],label)
+  if policy=='edge_per_minute': return (-(1.92*scores28[label]-1)/k,-scores28[label],label)
+  if policy=='quality': return (-scores28[label],k,label)
+  return (label,)
+ ev.sort(key=lambda e:(e[0],priority(e)))
+ result=[]
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1; outcomes=[]; counts={}; conflicts=0
+  for i,label,k,d in ev:
+   if i<a or i+k>=b: continue
+   if i<last: conflicts+=1; continue
+   last=i+k; outcomes.append(d); counts[label]=counts.get(label,0)+1
+  result.append(dict(stats=stats(np.array(outcomes)),per_day=len(outcomes)/max(1,days.iloc[a:b][t.iloc[a:b].dt.dayofweek<5].nunique()),counts=counts,blocked=conflicts))
+ return result
+def utility28(p):
+ return min(v['stats']['expectancy']*v['per_day'] for v in p[:2])
+rows28=[]
+for row in front27:
+ labels=row['labels']
+ policies={policy:replay28(labels,policy) for policy in ['alphabetical','short','quality','edge_per_minute']}
+ policy=max(policies,key=lambda k:utility28(policies[k]))
+ chosen=list(labels); removed=[]
+ current=policies[policy]
+ while len(chosen)>1:
+  best=None
+  for label in chosen:
+   p=replay28([x for x in chosen if x!=label],policy)
+   if any(p[j]['stats']['wr']<current[j]['stats']['wr'] or p[j]['stats']['expectancy']<current[j]['stats']['expectancy'] or p[j]['stats']['drawdown']>current[j]['stats']['drawdown']+1e-8 or p[j]['stats']['loss_streak']>current[j]['stats']['loss_streak'] or p[j]['per_day']<current[j]['per_day'] for j in [0,1]): continue
+   if best is None or utility28(p)>best[0]: best=(utility28(p),label,p)
+  if best is None: break
+  chosen.remove(best[1]); removed.append(best[1]); current=best[2]
+ rows28.append(dict(floor=row['floor'],policies=policies,selected_policy=policy,labels=chosen,archived_for_this_portfolio=removed,pruned=current))
+report28=dict(run=28,rows=rows28,limitations=['priority learned from training only, policy chosen on development splits','historical control reused','retrospective gap eligibility retained','pruning local not global','no live changes'])
+Path('research/results/deep_audit_07.json').write_text(json.dumps(report28,indent=2))
+print(json.dumps(report28,indent=2))
