@@ -1502,3 +1502,57 @@ raw.pop('NEW32',None)
 report32=dict(run=32,tested=tested32,qualified=len(rows32),passed=sum(q['passed'] for q in rows32),rows=rows32,limitations=['future movement used only for training enrichment','historical control reused','baseline free intervals used for screening only','combined replay unrestricted'])
 Path('research/results/sequence_32.json').write_text(json.dumps(report32,indent=2))
 print(json.dumps(dict(run=32,tested=tested32,qualified=len(rows32),passed=sum(q['passed'] for q in rows32),rows=rows32[:30]),indent=2))
+
+
+# Stage 33: reconstruct all development-qualified rules, audit six historical passes.
+audit33=[]; events33={}
+for j,q in enumerate(rows32):
+ key=f'S32-{j:02d}'
+ mask=(state10==q['state']).to_numpy()&valid11[5].to_numpy()
+ for name,side,threshold in q['rules']:
+  v=features32[name].to_numpy()
+  mask &= np.isfinite(v)&(v<=threshold if side<0 else v>=threshold)
+ ix=np.flatnonzero(mask)
+ raw[key]=[(int(i),key,5,float(delta11[5][i]*q['direction'])) for i in ix]
+ events33[key]=set(int(i) for i in ix if i<cuts[2])
+ if not q['passed']: continue
+ base=sim8([key]); trials=[]
+ for name,side,threshold in q['rules']:
+  v=features32[name].to_numpy()
+  sample=v[:cuts[1]]; sample=sample[np.isfinite(sample)]
+  scale=float(np.quantile(sample,.75)-np.quantile(sample,.25))
+  for shift in [-.1,.1]:
+   m=(state10==q['state']).to_numpy()&valid11[5].to_numpy()
+   for nn,ss,tt in q['rules']:
+    vv=features32[nn].to_numpy(); tt=tt+shift*scale if nn==name else tt
+    m &= np.isfinite(vv)&(vv<=tt if ss<0 else vv>=tt)
+   raw['PERT33']=[(int(i),'PERT33',5,float(delta11[5][i]*q['direction'])) for i in np.flatnonzero(m)]
+   trials.append(dict(feature=name,shift=shift,metrics=sim8(['PERT33'])))
+ months={}; last=-1
+ for i,_,k,d in raw[key]:
+  if i<last: continue
+  last=i+k; months.setdefault(str(month19[i]),[]).append(d)
+ audit33.append(dict(label=key,definition=q['rules'],state=q['state'],direction=q['direction'],standalone=base,monthly={m:stats(np.array(v)) for m,v in months.items()},perturbations=trials))
+raw.pop('PERT33',None)
+overlap33=[]
+for a,b in combinations([q['label'] for q in audit33],2):
+ x,y=events33[a],events33[b]
+ overlap33.append(dict(a=a,b=b,intersection=len(x&y),jaccard=len(x&y)/max(1,len(x|y))))
+# Compare additions using development constraints, not historical pass flags.
+portfolio33=[]
+for row in front27:
+ labels=list(row['labels']); baseline=sim8(labels); current=baseline; added=[]
+ remaining=list(events33)
+ while remaining:
+  options=[]
+  for key in remaining:
+   p=sim8(labels+[key])
+   if all(p[j]['stats']['wr']>=current[j]['stats']['wr'] and p[j]['stats']['expectancy']>=current[j]['stats']['expectancy'] and p[j]['stats']['drawdown']<=current[j]['stats']['drawdown']+1e-8 and p[j]['stats']['loss_streak']<=current[j]['stats']['loss_streak'] and p[j]['per_day']>=current[j]['per_day'] for j in [0,1]):
+    options.append((min(p[j]['per_day'] for j in [0,1]),key,p))
+  if not options: break
+  _,key,current=max(options,key=lambda z:(z[0],z[1]))
+  labels.append(key); added.append(key); remaining.remove(key)
+ portfolio33.append(dict(floor=row['floor'],added=added,baseline=baseline,metrics=current))
+report33=dict(run=33,audit=audit33,overlap=overlap33,portfolios=portfolio33,limitations=['six historical passes are exploratory','portfolio selection uses all 25 development-qualified rules','additional filter discovery pending','historical control reused'])
+Path('research/results/audit_33.json').write_text(json.dumps(report33,indent=2))
+print(json.dumps(dict(run=33,audit=[dict(label=q['label'],standalone=q['standalone']) for q in audit33],overlap=overlap33,portfolios=portfolio33),indent=2))
