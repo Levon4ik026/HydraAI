@@ -1556,3 +1556,65 @@ for row in front27:
 report33=dict(run=33,audit=audit33,overlap=overlap33,portfolios=portfolio33,limitations=['six historical passes are exploratory','portfolio selection uses all 25 development-qualified rules','additional filter discovery pending','historical control reused'])
 Path('research/results/audit_33.json').write_text(json.dumps(report33,indent=2))
 print(json.dumps(dict(run=33,audit=[dict(label=q['label'],standalone=q['standalone']) for q in audit33],overlap=overlap33,portfolios=portfolio33),indent=2))
+
+
+# Stage 34: development-only loss discrimination and portfolio replacements.
+features34=dict(features25); features34.update(features32)
+filters34=[]; profiles34={}; tested34=0
+for key in events33:
+ ev=raw[key]; ix=np.array([e[0] for e in ev],dtype=int); outcomes=np.array([e[3] for e in ev])
+ train=ix+5<cuts[1]; base=sim8([key]); ranking=[]
+ for name,series in features34.items():
+  v=series.to_numpy()[ix]; finite=np.isfinite(v); sample=v[train&finite]
+  if len(sample)<100: continue
+  win=v[train&finite&(outcomes>0)]; loss=v[train&finite&(outcomes<0)]
+  if len(win)<20 or len(loss)<20: continue
+  scale=np.quantile(sample,.75)-np.quantile(sample,.25)
+  if scale>0: ranking.append((abs(float(np.median(win)-np.median(loss)))/scale,name))
+ ranking.sort(reverse=True); profiles34[key]=ranking[:15]
+ options=[]
+ for _,name in ranking[:15]:
+  v=features34[name].to_numpy()[ix]; sample=v[train&np.isfinite(v)]
+  for threshold in np.unique(np.quantile(sample,[.2,.4,.6,.8])):
+   for side in [-1,1]:
+    keep=np.isfinite(v)&(v<=threshold if side<0 else v>=threshold)
+    raw['TMP34']=[(e[0],'TMP34',e[2],e[3]) for e,kp in zip(ev,keep) if kp]
+    p=sim8(['TMP34']); tested34+=1
+    if p[0]['stats']['n']<100 or p[1]['stats']['n']<50: continue
+    if any(p[j]['stats']['wr']<max(.57,base[j]['stats']['wr']) or p[j]['stats']['expectancy']<base[j]['stats']['expectancy'] for j in [0,1]): continue
+    options.append((min(p[j]['stats']['wr'] for j in [0,1]),name,side,float(threshold),p,list(raw['TMP34'])))
+ options.sort(key=lambda z:(z[0],z[4][1]['stats']['n']),reverse=True)
+ for j,(_,name,side,threshold,p,ev2) in enumerate(options[:2]):
+  label=f'F34-{key}-{j}'; raw[label]=[(i,label,k,d) for i,_,k,d in ev2]
+  filters34.append(dict(label=label,parent=key,feature=name,side=side,threshold=threshold,metrics=p))
+raw.pop('TMP34',None)
+# Same-day loss-rate correlation on development dates only, with common active days.
+daily34={}
+for key in list(events33)+[q['label'] for q in filters34]:
+ groups={}; last=-1
+ for i,_,k,d in raw[key]:
+  if i+k>=cuts[2] or i<last: continue
+  last=i+k; groups.setdefault(str(t.iloc[i].date()),[]).append(float(d<0))
+ daily34[key]={day:float(np.mean(v)) for day,v in groups.items()}
+corr34=[]
+for a,b in combinations(daily34,2):
+ common=sorted(set(daily34[a])&set(daily34[b]))
+ if len(common)<20: continue
+ x1=[daily34[a][d] for d in common]; x2=[daily34[b][d] for d in common]
+ if np.std(x1)>0 and np.std(x2)>0: corr34.append(dict(a=a,b=b,days=len(common),correlation=float(np.corrcoef(x1,x2)[0,1])))
+# Bounded one-for-one swaps: weakest ten by development standalone WR.
+swaps34=[]
+for row in front27:
+ labels=list(row['labels']); baseline=sim8(labels)
+ weakest=sorted(labels,key=lambda k:min(p['stats']['wr'] for p in sim8([k])[:2]))[:10]
+ best=None; tested=0
+ for old in weakest:
+  for new in list(events33)+[q['label'] for q in filters34]:
+   p=sim8([k for k in labels if k!=old]+[new]); tested+=1
+   if not all(p[j]['stats']['wr']>=baseline[j]['stats']['wr'] and p[j]['stats']['expectancy']>=baseline[j]['stats']['expectancy'] and p[j]['stats']['drawdown']<=baseline[j]['stats']['drawdown']+1e-8 and p[j]['stats']['loss_streak']<=baseline[j]['stats']['loss_streak'] and p[j]['per_day']>=baseline[j]['per_day'] for j in [0,1]): continue
+   score=min(p[j]['stats']['expectancy']*p[j]['per_day'] for j in [0,1])
+   if best is None or score>best[0]: best=(score,old,new,p)
+ swaps34.append(dict(floor=row['floor'],tested=tested,selected=None if best is None else dict(removed=best[1],added=best[2],metrics=best[3])))
+report34=dict(run=34,tested=tested34,filters=filters34,profiles=profiles34,correlations=corr34,swaps=swaps34,limitations=['daily correlation is descriptive, not causal','bounded swaps only','reused historical control','no production changes'])
+Path('research/results/loss_analysis_34.json').write_text(json.dumps(report34,indent=2))
+print(json.dumps(dict(run=34,tested=tested34,filters=filters34,correlations=len(corr34),swaps=swaps34),indent=2))
