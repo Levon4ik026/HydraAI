@@ -1221,3 +1221,58 @@ raw.pop('variant26',None)
 report26=dict(run=26,tested=tested26,profiles=report_rows26,limitations=['reused historical control','top twelve distinct features per candidate selected without holdout ranking','threshold perturbation 10 percent of training IQR','reduced diagnostic sample gates','no independent confirmation'])
 Path('research/results/deep_audit_05.json').write_text(json.dumps(report26,indent=2))
 print(json.dumps(report26,indent=2))
+
+
+# Deep audit 6: portfolio selection on train/validation only.
+pool27=list(reserve22); mapping27={}
+for row in report_rows26:
+ label=row['candidate']
+ for j,q in enumerate(row['top']):
+  if not q['robust']: continue
+  key=f'OPT-{label}-{j}'
+  assess26(label,q['rules'])
+  raw[key]=[(i,key,k,d) for i,_,k,d in raw['variant26']]
+  pool27.append(key); mapping27[key]=dict(parent=label,rules=q['rules'])
+raw.pop('variant26',None)
+for j,q in enumerate(variants24):
+ label=q['candidate']; rule=q['rule']; events=raw[label]
+ ix=np.array([e[0] for e in events],dtype=int)
+ if rule=='unfiltered': mask=np.ones(len(ix),dtype=bool)
+ elif rule.startswith('state:'): mask=(state10.iloc[ix]==rule.split(':',1)[1]).to_numpy()
+ else:
+  name,side,threshold=rule.split(':'); v=features15[name].to_numpy()[ix]
+  mask=v<=float(threshold) if int(side)<0 else v>=float(threshold)
+ key=f'LEG-{j:03d}'
+ raw[key]=[(i,key,k,-d if q['inverted'] else d) for (i,_,k,d),keep in zip(events,mask) if keep]
+ pool27.append(key); mapping27[key]=dict(parent=label,rule=rule,inverted=q['inverted'])
+# Deduplicate using development-period signals only.
+seen27=set(); unique27=[]; duplicates27=[]
+for key in pool27:
+ sig=tuple((i,k,d) for i,_,k,d in raw[key] if i+k<cuts[2])
+ if sig in seen27: duplicates27.append(key); continue
+ seen27.add(sig); unique27.append(key)
+def metrics27(labels):
+ p=sim8(labels)
+ return p
+def dev27(p):
+ a,b=p[:2]; return min(a['stats']['wr'],b['stats']['wr']),min(a['per_day'],b['per_day']),max(a['stats']['drawdown'],b['stats']['drawdown']),max(a['stats']['loss_streak'],b['stats']['loss_streak'])
+# Compare quality/frequency tradeoffs; no holdout-based selection.
+front27=[]
+for floor in [.57,.60,.63,.66,.69]:
+ chosen=[]; remaining=list(unique27)
+ while remaining:
+  best=None
+  for key in remaining:
+   p=metrics27(chosen+[key]); wr,rate,dd,streak=dev27(p)
+   if wr<floor or min(v['stats']['n'] for v in p[:2])<25: continue
+   score=(rate,wr,-dd,-streak)
+   if best is None or score>best[0]: best=(score,key,p)
+  if best is None: break
+  if chosen and best[0][0]<=dev27(metrics27(chosen))[1]: break
+  chosen.append(best[1]); remaining.remove(best[1])
+ if chosen:
+  p=metrics27(chosen)
+  front27.append(dict(floor=floor,labels=chosen,metrics=p,excluded=remaining))
+report27=dict(run=27,pool=len(pool27),unique=len(unique27),duplicates=duplicates27,baseline=metrics27(reserve22),frontier=front27,mapping=mapping27,limitations=['greedy search not global optimum','alphabetical simultaneous signal priority','historical control reused','future gap eligibility retained','no broker execution or live changes'])
+Path('research/results/deep_audit_06.json').write_text(json.dumps(report27,indent=2))
+print(json.dumps({k:v for k,v in report27.items() if k!='mapping'},indent=2))
