@@ -1322,3 +1322,54 @@ for row in front27:
 report28=dict(run=28,rows=rows28,limitations=['priority learned from training only, policy chosen on development splits','historical control reused','retrospective gap eligibility retained','pruning local not global','no live changes'])
 Path('research/results/deep_audit_07.json').write_text(json.dumps(report28,indent=2))
 print(json.dumps(report28,indent=2))
+
+
+# Deep audit 8: context profiles with frozen training estimates.
+import pickle
+context29=np.array([str(s)+'|'+str(int(hh)//8) for s,hh in zip(state10,t.dt.hour)])
+profiles29={}
+for label in unique27:
+ events=raw[label]
+ groups={}
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1; part={}
+  for i,_,k,d in events:
+   if i<a or i+k>=b or i<last: continue
+   last=i+k
+   part.setdefault(context29[i],[]).append(d)
+  for key,vals in part.items(): groups.setdefault(key,{})[str(a)]=stats(np.array(vals))
+ profiles29[label]=groups
+# Freeze contextual scores using training only; shrink sparse cells.
+prior29={}
+for label,groups in profiles29.items():
+ for key,parts in groups.items():
+  p=parts.get(str(cuts[0]),{})
+  prior29[label,key]=(p.get('wins',0)+20*scores28[label])/(p.get('n',0)+20)
+def replay29(labels,policy):
+ ev=[e for label in labels for e in raw[label]]
+ def score(e):
+  i,label,k,d=e
+  q=prior29.get((label,context29[i]),scores28[label])
+  return q if policy=='context_quality' else (1.92*q-1)/k
+ ev.sort(key=lambda e:(e[0],-score(e),e[1]))
+ out=[]
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1; outcomes=[]; counts={}
+  for i,label,k,d in ev:
+   if i<a or i+k>=b or i<last: continue
+   last=i+k; outcomes.append(d); counts[label]=counts.get(label,0)+1
+  out.append(dict(stats=stats(np.array(outcomes)),per_day=len(outcomes)/max(1,days.iloc[a:b][t.iloc[a:b].dt.dayofweek<5].nunique()),counts=counts))
+ return out
+rows29=[]
+for row in front27:
+ labels=row['labels']
+ policies={p:replay29(labels,p) for p in ['context_quality','context_edge_per_minute']}
+ policies['baseline']=sim8(labels)
+ selected=max(policies,key=lambda p:utility28(policies[p]))
+ rows29.append(dict(floor=row['floor'],selected=selected,policies=policies))
+report29=dict(run=29,profiles=profiles29,rows=rows29,limitations=['context bins fixed at nine trend/volatility states and three UTC blocks','training-only scores with twenty pseudo observations','historical control reused','retrospective gap eligibility retained'])
+Path('research/results/context_audit_29.json').write_text(json.dumps(report29,indent=2))
+# Trusted local research checkpoint for future standalone stages.
+with open('research/results/checkpoint29.pkl','wb') as fp:
+ pickle.dump(dict(raw={k:raw[k] for k in unique27},unique=unique27,front=front27,context=context29,days=days,t=t,cuts=cuts,scores=scores28,profiles=profiles29,prior=prior29,rows=rows29),fp,protocol=4)
+print(json.dumps(dict(run=29,rows=rows29,profile_count=len(profiles29)),indent=2))
