@@ -1022,3 +1022,49 @@ rank21.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report21=dict(run=21,tested=tested21,feature_count=len(features21),qualified=len(rank21),candidates=rank21,archive_count=len(archive21),limitations=['some features overlap prior searches','reused holdout','occupancy against seven only','production five excluded','no broker execution'])
 Path('research/results/wave5_run21.json').write_text(json.dumps(report21,indent=2))
 print(json.dumps(report21,indent=2))
+
+
+# Deep audit 1: reconstruct frozen signals, verify counts, deduplicate and profile.
+reserve22=list(active9); definitions22={}; duplicates22=[]; audit22=[]
+for run,rank,feat in [(13,rank13,features13),(15,rank15,features15),(16,rank16,features15),(19,rank19,features19),(20,rank20,features20),(21,rank21,features21)]:
+ for j,q in enumerate(rank):
+  if q['holdout']['n']<50 or q['holdout']['wr']<.57: continue
+  k=q['expiry']; direction=q['direction']; mask=np.ones(n,dtype=bool)
+  for rule in q['rule']:
+   v=feat[rule['feature']].to_numpy(); threshold=rule['threshold']
+   mask &= v<=threshold if rule['side']==-1 else v>=threshold
+  valid=valid11[k].to_numpy()&(state10==q['state']).to_numpy()
+  if 'utc_hours' in q:
+   start,end=q['utc_hours']; valid &= ((hour15>=start)&(hour15<end)).to_numpy()
+  ix=np.flatnonzero(mask&~np.r_[False,mask[:-1]]&valid)
+  label='R%d-%02d'%(run,j)
+  events=[(int(i),label,k,float(delta11[k][i]*direction)) for i in ix]
+  raw[label]=events
+  actual=sim8([label])
+  assert all(actual[z]['stats']['n']==q[key]['n'] and actual[z]['stats']['wins']==q[key]['wins'] for z,key in enumerate(['train','validation','holdout'])),label
+  signature=[(i,k,d) for i,_,k,d in events]
+  duplicate=next((b for b in reserve22 if [(i,k,d) for i,_,k,d in raw[b]]==signature),None)
+  if duplicate:
+   duplicates22.append(dict(label=label,duplicate_of=duplicate)); continue
+  reserve22.append(label); definitions22[label]=q
+for label in reserve22:
+ monthly={}; hours={}; states={}
+ for a,b in zip(cuts[:-1],cuts[1:]):
+  last=-1
+  for i,_,k,d in raw[label]:
+   if i<a or i+k>=b or i<last: continue
+   last=i+k
+   for group,key in [(monthly,str(t.iloc[i].strftime('%Y-%m'))),(hours,str(t.iloc[i].hour)),(states,str(state10.iloc[i]))]:
+    group.setdefault(key,[]).append(d)
+ audit22.append(dict(label=label,individual=sim8([label]),monthly={key:stats(np.array(v)) for key,v in monthly.items()},hours={key:stats(np.array(v)) for key,v in hours.items()},states={key:stats(np.array(v)) for key,v in states.items()}))
+sets22={label:set(i for i,_,k,d in raw[label] if i<cuts[2]) for label in reserve22}
+overlap22=[]
+for j,a in enumerate(reserve22):
+ for b in reserve22[j+1:]:
+  ratio=len(sets22[a]&sets22[b])/max(1,min(len(sets22[a]),len(sets22[b])))
+  if ratio>=.3: overlap22.append(dict(a=a,b=b,ratio=ratio))
+archive22=archive21+[dict(definition=q,reasons=['holdout_gate_failed']) for q in rank21 if q['holdout']['n']<50 or q['holdout']['wr']<.57]+duplicates22
+Path('research/results/deep_audit_archive.json').write_text(json.dumps(archive22,indent=2))
+report22=dict(run=22,reserve=reserve22,duplicates=duplicates22,definitions=definitions22,profiles=audit22,overlaps=overlap22,baseline=sim8(active9),all=sim8(reserve22),limitations=['reused historical control','exact signal deduplication uses full history','production five not included','no broker execution','retrospective gap eligibility'])
+Path('research/results/deep_audit_01.json').write_text(json.dumps(report22,indent=2))
+print(json.dumps({k:v for k,v in report22.items() if k not in ['profiles','definitions']},indent=2))
