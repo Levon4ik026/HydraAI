@@ -706,3 +706,64 @@ rank16.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report16=dict(run=16,tested=tested16,qualified=len(rank16),candidates=rank16,archive_count=len(archive16),limitations=['fixed UTC blocks','training-only feature ranking','reused holdout','occupancy against seven only','production five excluded','no broker execution'])
 Path('research/results/wave5_run16.json').write_text(json.dumps(report16,indent=2))
 print(json.dumps(report16,indent=2))
+
+
+# Run 17: short-horizon microstructure proxies.
+archive17=archive16+[dict(definition=q,reasons=['holdout_gate_failed']) for q in rank16 if q['holdout']['n']<50 or q['holdout']['wr']<.57]
+Path('research/results/wave5_archive17.json').write_text(json.dumps(archive17,indent=2))
+features17={}
+for p in [2,3,5,8,13,21]:
+ features17['move%d'%p]=c.diff(p)/atr
+ features17['accel%d'%p]=(c.diff(p)-c.diff(p).shift(p))/atr
+ features17['pressure%d'%p]=((2*c-h-l)/(h-l).replace(0,np.nan)).rolling(p).mean()
+ features17['range%d'%p]=(h-l).rolling(p).mean()/atr
+ features17['efficiency%d'%p]=c.diff(p)/r.abs().rolling(p).sum().replace(0,np.nan)
+ features17['upper_reject%d'%p]=(h.rolling(p).max()-c)/atr
+ features17['lower_reject%d'%p]=(c-l.rolling(p).min())/atr
+ features17['body_balance%d'%p]=(c-o).rolling(p).sum()/(c-o).abs().rolling(p).sum().replace(0,np.nan)
+features17.update({name:features15[name] for name in ['trend','vol','state_age','vol_change5','trend_change5','state_changes5']})
+rank17=[]; tested17=0
+k=5
+for state in eligible10:
+ for start,end in [(0,24),(0,8),(8,16),(16,24)]:
+  valid=valid11[k].to_numpy()&(state10==state).to_numpy()&((hour15>=start)&(hour15<end)).to_numpy()
+  train_mask=valid&(np.arange(n)+k<cuts[1])
+  future=((c.shift(-k)-o.shift(-1))/atr).to_numpy()
+  for direction in [1,-1]:
+   strong=train_mask&(future*direction>=1)
+   if strong.sum()<100: continue
+   proposals=[]
+   for name,v in features17.items():
+    arr=v.to_numpy(); ref=arr[train_mask&np.isfinite(arr)]
+    if len(ref)<100: continue
+    best=None
+    for quant in [.05,.15,.25,.75,.85,.95]:
+     threshold=float(np.quantile(ref,quant)); side=-1 if quant<.5 else 1
+     mask=arr<=threshold if side==-1 else arr>=threshold
+     if mask[train_mask].mean()>.95: continue
+     enrichment=float(mask[strong].mean()-mask[train_mask].mean())
+     if enrichment>0 and (best is None or enrichment>best[0]): best=(enrichment,name,threshold,side)
+    if best is not None: proposals.append(best)
+   proposals.sort(reverse=True)
+   top=proposals[:14]
+   masks=[features17[q[1]].to_numpy()<=q[2] if q[3]==-1 else features17[q[1]].to_numpy()>=q[2] for q in top]
+   for size in [1,2]:
+    for rule in combinations(range(len(top)),size):
+     tested17+=1
+     mask=masks[rule[0]].copy()
+     for j in rule[1:]: mask &= masks[j]
+     edge=mask&~np.r_[False,mask[:-1]]
+     ix=np.flatnonzero(edge&valid)
+     parts=[]
+     for a,b in zip(cuts[:-1],cuts[1:]):
+      chosen=[]; last=-1
+      for i in ix[(ix>=a)&(ix+k<b)]:
+       if i>=last: chosen.append(i); last=i+k
+      parts.append(delta11[k][np.array(chosen,dtype=int)]*direction)
+     tr,va=map(stats,parts[:2])
+     if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+      rank17.append(dict(state=state,utc_hours=[start,end],expiry=k,direction=direction,rule=[dict(feature=top[j][1],threshold=top[j][2],side=top[j][3]) for j in rule],train=tr,validation=va,holdout=stats(parts[2]),baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank17.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report17=dict(run=17,tested=tested17,feature_count=len(features17),qualified=len(rank17),candidates=rank17,archive_count=len(archive17),limitations=['OHLC proxies not order book','fixed UTC blocks','training-only feature ranking','reused holdout','occupancy against seven only','production five excluded','no broker execution'])
+Path('research/results/wave5_run17.json').write_text(json.dumps(report17,indent=2))
+print(json.dumps(report17,indent=2))
