@@ -479,3 +479,59 @@ rank12.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report12=dict(run=12,tested=tested12,qualified=len(rank12),candidates=rank12,archive_count=len(archive12),limitations=['M1 timestamps assumed bar opens; verify source convention before deployment','closed complete higher timeframe bars only','reused holdout','multiple testing exploratory','production five excluded','no broker execution'])
 Path('research/results/wave5_run12.json').write_text(json.dumps(report12,indent=2))
 print(json.dumps(report12,indent=2))
+
+
+# Run 13: outcome-guided discovery using training-only feature quantiles.
+archive13=archive12+[dict(definition=q,reasons=['holdout_wr_below_57_percent']) for q in rank12 if q['holdout']['n']<50 or q['holdout']['wr']<.57]
+Path('research/results/wave5_archive13.json').write_text(json.dumps(archive13,indent=2))
+features13={'trend':trend,'vol':vol,'body':(c-o)/atr,'upper_wick':(h-pd.concat([o,c],axis=1).max(axis=1))/atr,'lower_wick':(pd.concat([o,c],axis=1).min(axis=1)-l)/atr}
+for p in [5,15,30,60,120]:
+ features13['move%d'%p]=c.diff(p)/atr
+ features13['efficiency%d'%p]=c.diff(p)/r.abs().rolling(p).sum().replace(0,np.nan)
+ features13['range%d'%p]=(h.rolling(p).max()-l.rolling(p).min())/atr
+ features13['accel%d'%p]=(c.diff(p)-c.diff(p).shift(p))/atr
+ features13['location%d'%p]=(c-l.rolling(p).min())/(h.rolling(p).max()-l.rolling(p).min()).replace(0,np.nan)
+rank13=[]; tested13=0
+for state in eligible10:
+ state_mask=(state10==state).to_numpy()
+ for k in [5,30,60]:
+  valid=valid11[k].to_numpy()&state_mask
+  train_mask=valid&(np.arange(n)+k<cuts[1])
+  future=((c.shift(-k)-o.shift(-1))/atr).to_numpy()
+  for direction in [1,-1]:
+   # Future outcomes only identify training examples, never gate entries.
+   strong=train_mask&(future*direction>=2)
+   if strong.sum()<100: continue
+   proposals=[]
+   for name,v in features13.items():
+    arr=v.to_numpy(); good=arr[strong&np.isfinite(arr)]; ref=arr[train_mask&np.isfinite(arr)]
+    if len(good)<100 or len(ref)<100: continue
+    for quant in [.1,.2,.3,.7,.8,.9]:
+     threshold=float(np.quantile(ref,quant))
+     side=-1 if quant<.5 else 1
+     mask=(arr<=threshold) if side==-1 else (arr>=threshold)
+     enrichment=float(mask[strong].mean()-mask[train_mask].mean())
+     if enrichment>0: proposals.append((enrichment,name,threshold,side,mask))
+   proposals.sort(key=lambda q:q[0],reverse=True)
+   top=proposals[:12]
+   rules=[([q],q[4]) for q in top]
+   for j,q in enumerate(top):
+    for z in top[j+1:]:
+     if q[1]!=z[1]: rules.append(([q,z],q[4]&z[4]))
+   for rule,mask in rules:
+    tested13+=1
+    edge=mask&~np.r_[False,mask[:-1]]
+    ix=np.flatnonzero(edge&valid)
+    parts=[]
+    for a,b in zip(cuts[:-1],cuts[1:]):
+     chosen=[]; last=-1
+     for i in ix[(ix>=a)&(ix+k<b)]:
+      if i>=last: chosen.append(i); last=i+k
+     parts.append(delta11[k][np.array(chosen,dtype=int)]*direction)
+    tr,va=map(stats,parts[:2])
+    if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+     rank13.append(dict(state=state,expiry=k,direction=direction,rule=[dict(feature=q[1],threshold=q[2],side=q[3],enrichment=q[0]) for q in rule],train=tr,validation=va,holdout=stats(parts[2]),baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank13.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report13=dict(run=13,tested=tested13,qualified=len(rank13),candidates=rank13,archive_count=len(archive13),limitations=['strong move threshold 2 ATR and top 12 features exploratory','training-only feature quantiles and outcome enrichment','reused holdout','production five excluded','no broker execution'])
+Path('research/results/wave5_run13.json').write_text(json.dumps(report13,indent=2))
+print(json.dumps(report13,indent=2))
