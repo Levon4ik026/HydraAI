@@ -425,3 +425,57 @@ rank11.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report11=dict(run=11,tested=tested11,qualified=len(rank11),candidates=rank11,limitations=['reused holdout','rolling M1 horizons not actual resampled timeframes','multiple testing exploratory','production five excluded','no broker execution'])
 Path('research/results/wave5_run11.json').write_text(json.dumps(report11,indent=2))
 print(json.dumps(report11,indent=2))
+
+
+# Run 12: closed higher timeframe candles and multi-candle structures.
+archive12=archive9+[dict(definition=q,reasons=['holdout_wr_below_57_percent']) for q in rank11 if q['holdout']['n']<50 or q['holdout']['wr']<.57]
+Path('research/results/wave5_archive12.json').write_text(json.dumps(archive12,indent=2))
+patterns12={}
+# Input timestamps denote M1 bar opens, signals evaluated at bar close.
+bar_end=pd.DatetimeIndex(t+pd.Timedelta(minutes=1))
+for p in [5,15,30]:
+ frame=pd.DataFrame(dict(open=o.to_numpy(),high=h.to_numpy(),low=l.to_numpy(),close=c.to_numpy()),index=bar_end)
+ agg=frame.resample('%dmin'%p,closed='right',label='right').agg({'open':'first','high':'max','low':'min','close':'last'})
+ count=frame.close.resample('%dmin'%p,closed='right',label='right').count()
+ agg=agg.where(count.eq(p),axis=0)
+ cc=agg.close; oo=agg.open; hh=agg.high; ll=agg.low
+ rr=(hh-ll).rolling(20,min_periods=20).mean().replace(0,np.nan)
+ for q in [1,1.5,2]:
+  for side in [1,-1]:
+   impulse=(cc-oo)*side>=q*rr
+   rejection=((hh-cc) if side==1 else (cc-ll))>=q*rr
+   for kind,mask in [('impulse',impulse),('reject',rejection)]:
+    aligned=mask.reindex(bar_end,fill_value=False).to_numpy()
+    patterns12['htf_%d_%s_%s_%s'%(p,kind,q,side)]=pd.Series(aligned,index=x.index)
+ for q in [3,5]:
+  for side in [1,-1]:
+   mask=((cc-oo)*side>0).rolling(q).sum().eq(q)
+   patterns12['htf_%d_streak_%d_%s'%(p,q,side)]=pd.Series(mask.reindex(bar_end,fill_value=False).to_numpy(),index=x.index)
+for p in [3,5,10,20]:
+ for side in [1,-1]:
+  move=c.diff(p)*side/atr
+  for q in [2,3,5]:
+   patterns12['accel_%d_%d_%s'%(p,q,side)]=(move>=q)&(move>move.shift(p)) 
+   patterns12['decel_%d_%d_%s'%(p,q,side)]=(move.shift(1)>=q)&(move<move.shift(1))&((c-o)*side<0)
+  patterns12['sequence_%d_%s'%(p,side)]=((c-o)*side>0).rolling(p).sum().eq(p)
+rank12=[]; tested12=0
+for name,m in patterns12.items():
+ edge=m&~m.shift(1,fill_value=False)
+ for state in eligible10:
+  for k in [5,30,60]:
+   ix=np.flatnonzero(edge&(state10==state)&valid11[k])
+   parts=[]
+   for a,b in zip(cuts[:-1],cuts[1:]):
+    chosen=[]; last=-1
+    for i in ix[(ix>=a)&(ix+k<b)]:
+     if i>=last: chosen.append(i); last=i+k
+    parts.append(delta11[k][np.array(chosen,dtype=int)])
+   for direction in [1,-1]:
+    tested12+=1
+    tr,va=[stats(p*direction) for p in parts[:2]]
+    if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+     rank12.append(dict(pattern=name,state=state,expiry=k,direction=direction,train=tr,validation=va,holdout=stats(parts[2]*direction),baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank12.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report12=dict(run=12,tested=tested12,qualified=len(rank12),candidates=rank12,archive_count=len(archive12),limitations=['M1 timestamps assumed bar opens; verify source convention before deployment','closed complete higher timeframe bars only','reused holdout','multiple testing exploratory','production five excluded','no broker execution'])
+Path('research/results/wave5_run12.json').write_text(json.dumps(report12,indent=2))
+print(json.dumps(report12,indent=2))
