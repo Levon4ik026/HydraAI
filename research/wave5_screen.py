@@ -595,3 +595,64 @@ rank14.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report14=dict(run=14,tested=tested14,feature_count=len(features14),qualified=len(rank14),candidates=rank14,archive_count=len(archive14),limitations=['1.5 ATR outcome label and 18 distinct features exploratory','training-only quantiles','reused holdout','occupancy measured against seven only, not nine','production five excluded','no broker execution'])
 Path('research/results/wave5_run14.json').write_text(json.dumps(report14,indent=2))
 print(json.dumps(report14,indent=2))
+
+
+# Run 15: session and regime-transition discovery.
+archive15=archive14+[dict(definition=q,reasons=['holdout_gate_failed']) for q in rank14 if q['holdout']['n']<50 or q['holdout']['wr']<.57]
+Path('research/results/wave5_archive15.json').write_text(json.dumps(archive15,indent=2))
+features15=dict(features14)
+hour15=t.dt.hour
+features15['asia_utc']=hour15.between(0,7).astype(float)
+features15['europe_utc']=hour15.between(8,15).astype(float)
+features15['america_utc']=hour15.between(16,23).astype(float)
+features15['state_age']=state10.groupby(state10.ne(state10.shift()).cumsum()).cumcount()+1
+for p in [5,15,30,60]:
+ features15['vol_change%d'%p]=vol-vol.shift(p)
+ features15['trend_change%d'%p]=trend-trend.shift(p)
+ features15['pressure%d'%p]=((2*c-h-l)/(h-l).replace(0,np.nan)).rolling(p).mean()
+ features15['state_changes%d'%p]=state10.ne(state10.shift()).rolling(p).sum()
+rank15=[]; tested15=0
+for state in eligible10:
+ for k in [5,30,60]:
+  valid=valid11[k].to_numpy()&(state10==state).to_numpy()
+  train_mask=valid&(np.arange(n)+k<cuts[1])
+  future=((c.shift(-k)-o.shift(-1))/atr).to_numpy()
+  for direction in [1,-1]:
+   strong=train_mask&(future*direction>=2)
+   if strong.sum()<100: continue
+   proposals=[]
+   for name,v in features15.items():
+    arr=v.to_numpy(); ref=arr[train_mask&np.isfinite(arr)]
+    if len(ref)<100: continue
+    best=None
+    for quant in [.1,.25,.75,.9]:
+     threshold=float(np.quantile(ref,quant)); side=-1 if quant<.5 else 1
+     mask=arr<=threshold if side==-1 else arr>=threshold
+     if mask[train_mask].mean()>.95: continue
+     enrichment=float(mask[strong].mean()-mask[train_mask].mean())
+     if enrichment>0 and (best is None or enrichment>best[0]): best=(enrichment,name,threshold,side)
+    if best is not None: proposals.append(best)
+   proposals.sort(reverse=True)
+   top=proposals[:10]
+   masks=[features15[q[1]].to_numpy()<=q[2] if q[3]==-1 else features15[q[1]].to_numpy()>=q[2] for q in top]
+   from itertools import combinations
+   for size in [2,3]:
+    for rule in combinations(range(len(top)),size):
+     tested15+=1
+     mask=masks[rule[0]].copy()
+     for j in rule[1:]: mask &= masks[j]
+     edge=mask&~np.r_[False,mask[:-1]]
+     ix=np.flatnonzero(edge&valid)
+     parts=[]
+     for a,b in zip(cuts[:-1],cuts[1:]):
+      chosen=[]; last=-1
+      for i in ix[(ix>=a)&(ix+k<b)]:
+       if i>=last: chosen.append(i); last=i+k
+      parts.append(delta11[k][np.array(chosen,dtype=int)]*direction)
+     tr,va=map(stats,parts[:2])
+     if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+      rank15.append(dict(state=state,expiry=k,direction=direction,rule=[dict(feature=top[j][1],threshold=top[j][2],side=top[j][3]) for j in rule],train=tr,validation=va,holdout=stats(parts[2]),baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank15.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report15=dict(run=15,tested=tested15,feature_count=len(features15),qualified=len(rank15),candidates=rank15,archive_count=len(archive15),limitations=['fixed UTC blocks approximate sessions without DST','top ten and 2 ATR exploratory','reused holdout','occupancy against seven only','production five excluded','no broker execution'])
+Path('research/results/wave5_run15.json').write_text(json.dumps(report15,indent=2))
+print(json.dumps(report15,indent=2))
