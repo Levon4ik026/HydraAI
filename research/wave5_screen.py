@@ -378,3 +378,50 @@ rank10.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=Tru
 report10=dict(run=10,coverage=coverage10,eligible_states=eligible10,qualified=len(rank10),candidates=rank10,limitations=['coverage cutoff 15 percent exploratory','state selection and ranking development only','historical holdout reused','production five excluded','no broker execution'])
 Path('research/results/wave5_run10.json').write_text(json.dumps(report10,indent=2))
 print(json.dumps(report10,indent=2))
+
+
+# Run 11: complementary rising/flat regimes, multi-horizon candle structures.
+patterns11={}
+for p in [5,10,20,30,60,120]:
+ mean=c.rolling(p).mean(); sd=c.rolling(p).std().replace(0,np.nan)
+ z=(c-mean)/sd
+ u=r.clip(lower=0).rolling(p).mean(); d=(-r.clip(upper=0)).rolling(p).mean()
+ rs=100*u/(u+d)
+ for q in [1.5,2,2.5,3]:
+  patterns11['upper_z_reentry_%d_%s'%(p,q)]=(z.shift(1)>=q)&(z<q)
+ for q in [70,80,90]:
+  patterns11['rsi_upper_exit_%d_%d'%(p,q)]=(rs.shift(1)>=q)&(rs<q)
+ hi=h.shift(1).rolling(p).max(); lo=l.shift(1).rolling(p).min()
+ for q in [0.5,1,2]:
+  patterns11['upper_exhaust_%d_%s'%(p,q)]=(h>=hi)&((h-c)/atr>=q)&(c<o)
+  patterns11['bull_resume_%d_%s'%(p,q)]=(c>mean)&(l<=mean)&((c-o)/atr>=q)
+  patterns11['bear_engulf_%d_%s'%(p,q)]=(c<o)&(c.shift(1)>o.shift(1))&(o>=c.shift(1))&(c<=o.shift(1))&((o-c)/atr>=q)&(c>mean)
+ patterns11['momentum_div_%d'%p]=(h>hi)&(r.rolling(5).mean()<r.rolling(p).mean())&(c<o)
+for p in [15,30,60]:
+ slow=c.rolling(p*4).mean(); fast=c.rolling(p).mean()
+ patterns11['multi_horizon_bull_%d'%p]=(fast>slow)&(slow>slow.shift(p))&(c>fast)&(c.shift(1)<=fast.shift(1))
+ patterns11['multi_horizon_bear_%d'%p]=(fast>slow)&(c<fast)&(c.shift(1)>=fast.shift(1))
+# Precompute validity and outcomes, select on development only.
+valid11={k:((t.shift(-k)-t).dt.total_seconds()==k*60)&(t.dt.dayofweek<5)&(t.shift(-k).dt.dayofweek<5) for k in [5,30,60]}
+delta11={k:np.sign(c.shift(-k)-o.shift(-1)).to_numpy() for k in valid11}
+rank11=[]; tested11=0
+for name,m in patterns11.items():
+ edge=m&~m.shift(1,fill_value=False)
+ for state in eligible10:
+  for k in [5,30,60]:
+   ix=np.flatnonzero(edge&(state10==state)&valid11[k])
+   parts=[]
+   for a,b in zip(cuts[:-1],cuts[1:]):
+    chosen=[]; last=-1
+    for i in ix[(ix>=a)&(ix+k<b)]:
+     if i>=last: chosen.append(i); last=i+k
+    parts.append(delta11[k][np.array(chosen,dtype=int)])
+   for direction in [1,-1]:
+    tested11+=1
+    tr,va=[stats(p*direction) for p in parts[:2]]
+    if tr['n']>=100 and va['n']>=50 and min(tr['wr'],va['wr'])>=.57:
+     rank11.append(dict(pattern=name,state=state,expiry=k,direction=direction,train=tr,validation=va,holdout=stats(parts[2]*direction),baseline_busy_at_signal=float(busy10[ix[ix<cuts[2]]].mean()) if (ix<cuts[2]).any() else 1))
+rank11.sort(key=lambda q:min(q['train']['wr'],q['validation']['wr']),reverse=True)
+report11=dict(run=11,tested=tested11,qualified=len(rank11),candidates=rank11,limitations=['reused holdout','rolling M1 horizons not actual resampled timeframes','multiple testing exploratory','production five excluded','no broker execution'])
+Path('research/results/wave5_run11.json').write_text(json.dumps(report11,indent=2))
+print(json.dumps(report11,indent=2))
