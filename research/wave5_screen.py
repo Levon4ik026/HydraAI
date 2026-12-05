@@ -1373,3 +1373,30 @@ Path('research/results/context_audit_29.json').write_text(json.dumps(report29,in
 with open('research/results/checkpoint29.pkl','wb') as fp:
  pickle.dump(dict(raw={k:raw[k] for k in unique27},unique=unique27,front=front27,context=context29,days=days,t=t,cuts=cuts,scores=scores28,profiles=profiles29,prior=prior29,rows=rows29),fp,protocol=4)
 print(json.dumps(dict(run=29,rows=rows29,profile_count=len(profiles29)),indent=2))
+
+
+# Deep audit 9: contextual admission, frozen training estimates.
+rows30=[]
+for row in front27:
+ labels=row['labels']; trials=[]
+ for threshold in [.52,.55,.57,.60,.63,.66]:
+  for minimum in [10,20,40]:
+   keys=[]
+   for label in labels:
+    key='G30-'+label
+    def allowed(i):
+     ctx=context29[i]
+     cell=profiles29[label].get(ctx,{}).get(str(cuts[0]),{})
+     return cell.get('n',0)>=minimum and prior29.get((label,ctx),0)>=threshold
+    raw[key]=[(i,key,k,d) for i,_,k,d in raw[label] if allowed(i)]
+    keys.append(key)
+   p=sim8(keys)
+   trials.append(dict(threshold=threshold,minimum=minimum,metrics=p))
+   for key in keys: raw.pop(key,None)
+ baseline=sim8(labels)
+ eligible=[q for q in trials if all(q['metrics'][j]['stats']['wr']>=baseline[j]['stats']['wr'] and q['metrics'][j]['stats']['drawdown']<=baseline[j]['stats']['drawdown'] and q['metrics'][j]['stats']['loss_streak']<=baseline[j]['stats']['loss_streak'] and q['metrics'][j]['stats']['n']>=25 for j in [0,1])]
+ selected=max(eligible,key=lambda q:utility28(q['metrics']),default=None)
+ rows30.append(dict(floor=row['floor'],baseline=baseline,selected=selected,trials=trials))
+report30=dict(run=30,rows=rows30,limitations=['training context estimates frozen','selection on development only','frequency tradeoff explicitly reported','reused historical control','monthly replication and free interval search pending'])
+Path('research/results/context_gate_30.json').write_text(json.dumps(report30,indent=2))
+print(json.dumps(dict(run=30,rows=[{k:v for k,v in q.items() if k!='trials'} for q in rows30]),indent=2))
