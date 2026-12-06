@@ -93,7 +93,10 @@ class LoopbackRecoveryTests(unittest.TestCase):
     def test_disconnect_discards_incomplete_session_history(self):
         self.check_collector_retry(interrupt_history=True)
 
-    def check_collector_retry(self, *, roll_minute=False, interrupt_history=False):
+    def test_ready_session_receives_close_without_status(self):
+        self.check_collector_retry(empty_close=True)
+
+    def check_collector_retry(self, *, roll_minute=False, interrupt_history=False, empty_close=False):
         boundary = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
         minutes = [boundary - timedelta(minutes=i) for i in range(275, 0, -1)]
 
@@ -165,7 +168,10 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     if roll_minute:
                         stamp = int(boundary.timestamp()) + feed.PO_TIME_OFFSET_SECONDS
                         await send_page([[stamp, 1, 1, 1, 1]])
-                await socket.wait_closed()
+                if empty_close:
+                    await socket.close(code=None)
+                else:
+                    await socket.wait_closed()
 
             async with serve(server_session, "127.0.0.1", 0) as server:
                 port = server.sockets[0].getsockname()[1]
@@ -191,7 +197,10 @@ class LoopbackRecoveryTests(unittest.TestCase):
                             "interrupted history" if interrupt_history else "heartbeat missed",
                             observed[1][1],
                         )
-                        self.assertIn("heartbeat missed", observed[4][1])
+                        self.assertIn(
+                            "received 1005" if empty_close else "heartbeat missed",
+                            observed[4][1],
+                        )
                     finally:
                         task.cancel()
                         with self.assertRaises(asyncio.CancelledError):
@@ -239,3 +248,35 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     asyncio.run(feed.main())
                 self.assertEqual([call.args[0] for call in sleep.await_args_list],
                                  [1, 2, 4, 8, 16, 30, 30, 30])
+
+    def test_only_sustained_ready_session_resets_backoff(self):
+        now = 100.0
+        attempts = 0
+
+        async def fail_session(token, writer, archive, state, counters, recovering):
+            nonlocal now, attempts
+            self.assertIsNone(state["ready_since"])
+            attempts += 1
+            if attempts == 5:
+                raise asyncio.CancelledError
+            if attempts in (2, 3):
+                state["ready_since"] = now
+                now += feed.STABLE_SESSION_SECONDS - 1 if attempts == 2 else feed.STABLE_SESSION_SECONDS
+            raise OSError("fixture: disconnected")
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(feed, "DATA_DIR", root),
+                patch.object(feed, "CSV_PATH", root / "candles.csv"),
+                patch.object(feed, "LOG_PATH", root / "connections.csv"),
+                patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
+                patch.object(feed, "run_session", new=fail_session),
+                patch.object(feed, "time") as clock,
+                patch.object(feed.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            ):
+                clock.monotonic.side_effect = lambda: now
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(feed.main())
+                self.assertEqual([call.args[0] for call in sleep.await_args_list],
+                                 [1, 2, 1, 2])
