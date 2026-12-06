@@ -85,6 +85,15 @@ class LoopbackRecoveryTests(unittest.TestCase):
                 self.assertTrue(session.await_args.kwargs["recovering"])
 
     def test_collector_retries_and_waits_for_current_session(self):
+        self.check_collector_retry()
+
+    def test_window_moves_between_history_pages(self):
+        self.check_collector_retry(roll_minute=True)
+
+    def test_disconnect_discards_incomplete_session_history(self):
+        self.check_collector_retry(interrupt_history=True)
+
+    def check_collector_retry(self, *, roll_minute=False, interrupt_history=False):
         boundary = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
         minutes = [boundary - timedelta(minutes=i) for i in range(275, 0, -1)]
 
@@ -121,7 +130,7 @@ class LoopbackRecoveryTests(unittest.TestCase):
                 await socket.send(b"{}")
                 await socket.recv()
                 await socket.recv()
-                if first_session:
+                if first_session and not interrupt_history:
                     # File is fresh, but this session has provided no candles.
                     await socket.wait_closed()
                     return
@@ -129,7 +138,7 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     [int(minute.timestamp()) + feed.PO_TIME_OFFSET_SECONDS, 1, 1, 1, 1]
                     for minute in minutes
                 ]
-                for page in (candles[:-1], candles[-1:]):
+                async def send_page(page):
                     await socket.send('451-["updateHistoryNewFast"]')
                     await socket.send("2")
                     self.assertEqual(await socket.recv(), "3")
@@ -137,6 +146,25 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     await socket.send(json.dumps({
                         "asset": feed.ASSET, "period": feed.PERIOD, "candles": page,
                     }).encode())
+                    # Pong synchronizes with the collector after the preceding merge.
+                    await socket.send("2")
+                    self.assertEqual(await socket.recv(), "3")
+
+                if interrupt_history:
+                    if first_session:
+                        await send_page(candles[:-1])
+                        await socket.close(code=1011, reason="fixture: interrupted history")
+                        return
+                    await send_page(candles[-1:])
+                    await send_page(candles[:-1])
+                else:
+                    await send_page(candles[:-1])
+                    if roll_minute:
+                        clock.now.return_value = boundary + timedelta(minutes=1)
+                    await send_page(candles[-1:])
+                    if roll_minute:
+                        stamp = int(boundary.timestamp()) + feed.PO_TIME_OFFSET_SECONDS
+                        await send_page([[stamp, 1, 1, 1, 1]])
                 await socket.wait_closed()
 
             async with serve(server_session, "127.0.0.1", 0) as server:
@@ -159,7 +187,10 @@ class LoopbackRecoveryTests(unittest.TestCase):
                             "CONNECTING", "DISCONNECTED", "CONNECTING",
                             "CONNECTED", "DISCONNECTED",
                         ])
-                        self.assertIn("heartbeat missed", observed[1][1])
+                        self.assertIn(
+                            "interrupted history" if interrupt_history else "heartbeat missed",
+                            observed[1][1],
+                        )
                         self.assertIn("heartbeat missed", observed[4][1])
                     finally:
                         task.cancel()
@@ -190,3 +221,21 @@ class LoopbackRecoveryTests(unittest.TestCase):
                         self.assertEqual(feed.heartbeat_remaining(heartbeat), 1.5)
 
         asyncio.run(run())
+
+
+    def test_retry_backoff_caps_at_thirty_seconds(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(feed, "DATA_DIR", root),
+                patch.object(feed, "CSV_PATH", root / "candles.csv"),
+                patch.object(feed, "LOG_PATH", root / "connections.csv"),
+                patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
+                patch.object(feed, "run_session", new_callable=AsyncMock) as session,
+                patch.object(feed.asyncio, "sleep", new_callable=AsyncMock) as sleep,
+            ):
+                session.side_effect = [OSError("fixture: offline")] * 8 + [asyncio.CancelledError]
+                with self.assertRaises(asyncio.CancelledError):
+                    asyncio.run(feed.main())
+                self.assertEqual([call.args[0] for call in sleep.await_args_list],
+                                 [1, 2, 4, 8, 16, 30, 30, 30])
