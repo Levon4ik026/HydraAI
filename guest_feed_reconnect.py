@@ -1181,11 +1181,11 @@ async def main():
                 attempt += 1
                 delay = min(2 ** (attempt - 1), MAX_RECONNECT_DELAY)
 
-                log_connection_event("CONNECTION_LOST", attempt, f"{type(error).__name__}: {error}")
                 emit_status(
                     "DISCONNECTED",
                     f"{type(error).__name__}: {error}"
                 )
+                log_connection_event("CONNECTION_LOST", attempt, f"{type(error).__name__}: {error}")
                 print(
                     "\nCONNECTION LOST:",
                     type(error).__name__,
