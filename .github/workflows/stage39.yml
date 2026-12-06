@@ -1,0 +1,34 @@
+name: Stage 39 candidate registry
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/stage39.py', '.github/workflows/stage39.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  registry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - uses: actions/cache/restore@v4
+        with:
+          path: research/results/stage39.sqlite
+          key: stage39-${{ github.run_id }}
+          restore-keys: stage39-
+      - run: python research/stage39.py
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: research/results/stage39.sqlite
+          key: stage39-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage39-registry
+          path: research/results/stage39*
