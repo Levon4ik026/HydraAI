@@ -1,0 +1,25 @@
+name: Stage 38 research infrastructure
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/stage38.py', '.github/workflows/stage38.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  infrastructure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - run: python research/stage38.py
+      - run: python research/stage38.py
+      - run: python -c "import json; r=json.load(open('research/results/stage38.json')); assert r['run']==38 and r['checkpoint_reused']"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stage38-infrastructure
+          path: research/results/stage38*
