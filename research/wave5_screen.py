@@ -1688,3 +1688,41 @@ for row in rows35:
 report36=dict(run=36,rows=rows36,limitations=['frozen rules were selected using this archive; chronological diagnostics are not independent walk-forward','original ties excluded from perturbed scenarios because direction is not stored','delay shifts both entry and expiry','no production changes'])
 Path('research/results/stability_36.json').write_text(json.dumps(report36,indent=2))
 print(json.dumps(report36,indent=2))
+
+
+# Stage 37: margin-aware screening with training-only threshold selection.
+rows37=[]; tested37=0
+for k in [5,30,60]:
+ move=(c.shift(-k)-o.shift(-1)).to_numpy()
+ for state in sorted(set(state10)):
+  base=(state10==state).to_numpy()&valid11[k].to_numpy()
+  train=base&(np.arange(n)+k<cuts[1])
+  for direction in [-1,1]:
+   target=direction*move>=.00015
+   ranked=[]
+   for name,series in features25.items():
+    v=series.to_numpy(); sample=v[train&np.isfinite(v)]
+    if len(sample)<200: continue
+    for q in [.1,.2,.8,.9]:
+     threshold=float(np.quantile(sample,q)); side=-1 if q<.5 else 1
+     mask=np.isfinite(v)&(v<=threshold if side<0 else v>=threshold)
+     m=train&mask
+     if m.sum()<200: continue
+     ranked.append((float(target[m].mean()),name,side,threshold,mask))
+   ranked.sort(key=lambda z:z[0],reverse=True)
+   top=ranked[:12]
+   for pair in [(z,) for z in top]+list(combinations(top,2)):
+    if len({z[1] for z in pair})!=len(pair): continue
+    mask=base.copy()
+    for z in pair: mask &= z[4]
+    ix=np.flatnonzero(mask); tested37+=1
+    metrics=[]
+    for pip in [0,.5,1,2]:
+     raw['TMP37']=[(int(i),'TMP37',k,float(np.sign(direction*move[i]-pip*.0001))) for i in ix]
+     metrics.append(sim8(['TMP37']))
+    if any(metrics[0][j]['stats']['n']<([100,50][j]) or metrics[0][j]['stats']['wr']<.57 or metrics[1][j]['stats']['wr']<.55 or metrics[2][j]['stats']['expectancy']<=0 for j in [0,1]): continue
+    rows37.append(dict(expiry=k,state=str(state),direction=direction,rules=[list(z[1:4]) for z in pair],metrics=metrics,passed=metrics[0][2]['stats']['n']>=50 and metrics[0][2]['stats']['wr']>=.57 and metrics[1][2]['stats']['wr']>=.55 and metrics[2][2]['stats']['expectancy']>0))
+raw.pop('TMP37',None)
+report37=dict(run=37,tested=tested37,qualified=len(rows37),passed=sum(q['passed'] for q in rows37),rows=rows37,limitations=['historical control reused','margin thresholds are hypothetical','full nested walk-forward pending','no production changes'])
+Path('research/results/margin_37.json').write_text(json.dumps(report37,indent=2))
+print(json.dumps(dict(run=37,tested=tested37,qualified=len(rows37),passed=sum(q['passed'] for q in rows37),rows=rows37[:30]),indent=2))
