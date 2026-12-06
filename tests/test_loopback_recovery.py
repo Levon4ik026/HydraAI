@@ -6,7 +6,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
+
+import guest_feed_reconnect as feed
 
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
@@ -60,8 +62,6 @@ class LoopbackRecoveryTests(unittest.TestCase):
             check_recovery(Path(directory))
 
     def test_disconnect_visible_when_log_write_fails(self):
-        import guest_feed_reconnect as feed
-
         def log(event, *args):
             if event == "CONNECTION_LOST":
                 raise OSError("log unavailable")
@@ -72,11 +72,113 @@ class LoopbackRecoveryTests(unittest.TestCase):
                 patch.object(feed, "DATA_DIR", root),
                 patch.object(feed, "CSV_PATH", root / "candles.csv"),
                 patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
-                patch.object(feed, "run_session", side_effect=TimeoutError("heartbeat")),
+                patch.object(feed, "run_session", new_callable=AsyncMock) as session,
                 patch.object(feed, "log_connection_event", side_effect=log),
                 patch.object(feed, "emit_status") as status,
+                patch.object(feed, "MAX_RECONNECT_DELAY", 0),
             ):
-                with self.assertRaisesRegex(OSError, "log unavailable"):
+                session.side_effect = [TimeoutError("heartbeat"), asyncio.CancelledError]
+                with self.assertRaises(asyncio.CancelledError):
                     asyncio.run(feed.main())
                 self.assertEqual([call.args[0] for call in status.call_args_list],
-                                 ["CONNECTING", "DISCONNECTED"])
+                                 ["CONNECTING", "DISCONNECTED", "CONNECTING"])
+                self.assertTrue(session.await_args.kwargs["recovering"])
+
+    def test_collector_retries_and_waits_for_current_session(self):
+        boundary = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
+        minutes = [boundary - timedelta(minutes=i) for i in range(275, 0, -1)]
+
+        async def run(root):
+            path = root / "candles.csv"
+            with CandleArchive(path) as archive:
+                archive.replace_rows([
+                    dict(datetime_utc=minute.isoformat(), open=1, high=1, low=1, close=1)
+                    for minute in minutes
+                ])
+
+            events = asyncio.Queue()
+            connection_count = 0
+
+            async def server_session(socket):
+                nonlocal connection_count
+                connection_count += 1
+                first_session = connection_count == 1
+                await socket.send('0{"pingInterval":200,"pingTimeout":300}')
+                self.assertEqual(await socket.recv(), "40")
+                await socket.send("40")
+                await socket.recv()
+                await socket.send('451-["successauth"]')
+                await socket.send("2")
+                self.assertEqual(await socket.recv(), "3")
+                await socket.send(b"{}")
+                await socket.send('451-["updateAssets"]')
+                await socket.send(b"{}")
+                await socket.recv()
+                await socket.recv()
+                if first_session:
+                    # File is fresh, but this session has provided no candles.
+                    await socket.wait_closed()
+                    return
+                await socket.send('451-["updateHistoryNewFast"]')
+                await socket.send("2")
+                self.assertEqual(await socket.recv(), "3")
+                candles = [
+                    [int(minute.timestamp()) + feed.PO_TIME_OFFSET_SECONDS, 1, 1, 1, 1]
+                    for minute in minutes
+                ]
+                await socket.send(json.dumps({
+                    "asset": feed.ASSET, "period": feed.PERIOD, "candles": candles,
+                }).encode())
+                await socket.wait_closed()
+
+            async with serve(server_session, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                with (
+                    patch.object(feed, "URL", f"ws://127.0.0.1:{port}"),
+                    patch.object(feed, "DATA_DIR", root),
+                    patch.object(feed, "CSV_PATH", path),
+                    patch.object(feed, "LOG_PATH", root / "connections.csv"),
+                    patch.object(feed, "MAX_RECONNECT_DELAY", 0),
+                    patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
+                    patch.object(feed, "emit_status", side_effect=lambda *event: events.put_nowait(event)),
+                    patch.object(feed, "datetime", wraps=datetime) as clock,
+                ):
+                    clock.now.return_value = boundary
+                    task = asyncio.create_task(feed.main())
+                    try:
+                        observed = [await asyncio.wait_for(events.get(), 3) for _ in range(5)]
+                        self.assertEqual([status for status, _ in observed], [
+                            "CONNECTING", "DISCONNECTED", "CONNECTING",
+                            "CONNECTED", "DISCONNECTED",
+                        ])
+                        self.assertIn("heartbeat missed", observed[1][1])
+                        self.assertIn("heartbeat missed", observed[4][1])
+                    finally:
+                        task.cancel()
+                        with self.assertRaises(asyncio.CancelledError):
+                            await task
+
+        with TemporaryDirectory() as directory:
+            asyncio.run(run(Path(directory)))
+
+    def test_ping_during_attachment_renews_heartbeat(self):
+        async def run():
+            async def ping_between_packets(socket):
+                await socket.send("2")
+                self.assertEqual(await socket.recv(), "3")
+                await socket.send(b"payload")
+
+            async with serve(ping_between_packets, "127.0.0.1", 0) as server:
+                port = server.sockets[0].getsockname()[1]
+                async with connect(f"ws://127.0.0.1:{port}", proxy=None) as socket:
+                    with patch.object(feed, "time") as clock:
+                        clock.monotonic.return_value = 10
+                        heartbeat = dict(ping=0, pong_sent=0, pong_received=0,
+                                         last_server_ping=9, ping_interval_ms=1000,
+                                         ping_timeout_ms=500)
+                        payload = await feed.recv_binary_attachment(socket, heartbeat=heartbeat)
+                        self.assertEqual(payload, b"payload")
+                        self.assertEqual(heartbeat["last_server_ping"], 10)
+                        self.assertEqual(feed.heartbeat_remaining(heartbeat), 1.5)
+
+        asyncio.run(run())
