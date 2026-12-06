@@ -6,12 +6,13 @@ import json
 import os
 import time
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 import websockets
 from hydra_demo.candle_archive import CandleArchive
+from hydra_data_quality import completed_window_ready, load_and_check
 
 
 URL = "wss://try-demo-eu.po.market/socket.io/?EIO=4&transport=websocket"
@@ -133,11 +134,31 @@ def describe_payload_shape(value, path="root", depth=0):
         print(f"{indent}{path}: {type(value).__name__}")
 
 
+def heartbeat_remaining(heartbeat):
+    interval = heartbeat["ping_interval_ms"] + heartbeat["ping_timeout_ms"]
+    remaining = heartbeat["last_server_ping"] + interval / 1000 - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError("Engine.IO server heartbeat missed.")
+    return remaining
+
+
+async def reply_to_ping(ws, heartbeat):
+    if heartbeat is not None:
+        heartbeat["ping"] += 1
+        heartbeat["last_server_ping"] = time.monotonic()
+    await ws.send("3")
+    if heartbeat is not None:
+        heartbeat["pong_sent"] += 1
+
+
 async def recv_binary_attachment(ws, timeout=10, heartbeat=None):
     deadline = time.monotonic() + timeout
 
     while True:
         remaining = deadline - time.monotonic()
+
+        if heartbeat is not None:
+            remaining = min(remaining, heartbeat_remaining(heartbeat))
 
         if remaining <= 0:
             raise asyncio.TimeoutError(
@@ -149,11 +170,7 @@ async def recv_binary_attachment(ws, timeout=10, heartbeat=None):
         )
 
         if msg == "2":
-            if heartbeat is not None:
-                heartbeat["ping"] += 1
-            await ws.send("3")
-            if heartbeat is not None:
-                heartbeat["pong_sent"] += 1
+            await reply_to_ping(ws, heartbeat)
             continue
 
         if msg == "3":
@@ -171,7 +188,7 @@ async def recv_binary_attachment(ws, timeout=10, heartbeat=None):
 
 
 
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 
 def aggregate_observed_tick(current, tick_time, price):
@@ -533,6 +550,9 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
         f"server_replaced={server_replaced}",
         f"rejected={rejected}",
     )
+    return server_minutes
+
+
 async def run_session(token, writer, file, state,
                       counters, recovering):
 
@@ -546,6 +566,27 @@ async def run_session(token, writer, file, state,
     ) as ws:
 
         session_started = time.monotonic()
+        session_minutes = set()
+        ready = False
+
+        def accept_history(payload, timestamp_offset=PO_TIME_OFFSET_SECONDS):
+            nonlocal ready
+            minutes = merge_history_candles(
+                payload, file, writer, state, counters, timestamp_offset,
+            )
+            if ready or not minutes:
+                return
+            now = datetime.now(timezone.utc)
+            boundary = now.replace(second=0, microsecond=0)
+            window = {boundary - timedelta(minutes=i) for i in range(1, 276)}
+            session_minutes.update(minutes & window)
+            session_minutes.intersection_update(window)
+            if window <= session_minutes and completed_window_ready(
+                load_and_check(file.name, now=now), now
+            ):
+                ready = True
+                emit_status("CONNECTED", f"{ASSET}, M{PERIOD}")
+
         history_pages_requested = 0
         history_page_pending = False
         max_history_pages = 100
@@ -637,12 +678,14 @@ async def run_session(token, writer, file, state,
 
         connected = False
 
+        deadline = time.monotonic() + 15
         while not connected:
-            msg = await asyncio.wait_for(ws.recv(), timeout=15)
+            msg = await asyncio.wait_for(
+                ws.recv(), timeout=min(deadline - time.monotonic(), heartbeat_remaining(heartbeat))
+            )
 
             if msg == "2":
-                heartbeat["last_server_ping"] = time.monotonic()
-                await ws.send("3")
+                await reply_to_ping(ws, heartbeat)
 
             elif isinstance(msg, str) and msg.startswith("40"):
                 connected = True
@@ -669,13 +712,15 @@ async def run_session(token, writer, file, state,
 
         while time.monotonic() < deadline:
             try:
-                msg = await asyncio.wait_for(ws.recv(), timeout=10)
+                msg = await asyncio.wait_for(
+                    ws.recv(), timeout=min(deadline - time.monotonic(), heartbeat_remaining(heartbeat))
+                )
             except asyncio.TimeoutError:
+                heartbeat_remaining(heartbeat)
                 continue
 
             if msg == "2":
-                heartbeat["last_server_ping"] = time.monotonic()
-                await ws.send("3")
+                await reply_to_ping(ws, heartbeat)
                 continue
 
             if isinstance(msg, str) and msg.startswith("451-"):
@@ -684,7 +729,7 @@ async def run_session(token, writer, file, state,
                     if '"' in msg else "unknown"
                 )
 
-                await recv_binary_attachment(ws, timeout=10)
+                await recv_binary_attachment(ws, timeout=10, heartbeat=heartbeat)
 
                 print("Server event:", event_name)
 
@@ -730,7 +775,6 @@ async def run_session(token, writer, file, state,
 
         print("HISTORY REQUEST SENT: 250 candles, EURUSD M1.")
 
-        emit_status("CONNECTED", f"{ASSET}, M{PERIOD}")
         print("Waiting for market ticks. Ctrl+C to stop.")
 
         current = state.get("current_candle")
@@ -742,48 +786,28 @@ async def run_session(token, writer, file, state,
         last_status = time.monotonic()
 
         while True:
-            heartbeat_deadline = (
-                heartbeat["last_server_ping"]
-                + (heartbeat["ping_interval_ms"]
-                   + heartbeat["ping_timeout_ms"]) / 1000
-            )
-            heartbeat_remaining = heartbeat_deadline - time.monotonic()
-
-            if heartbeat_remaining <= 0:
-                raise TimeoutError(
-                    "Engine.IO server heartbeat missed: "
-                    f"no ping for "
-                    f"{heartbeat["ping_interval_ms"] + heartbeat["ping_timeout_ms"]}ms"
-                )
+            remaining = heartbeat_remaining(heartbeat)
 
             try:
                 msg = await asyncio.wait_for(
-                    ws.recv(), timeout=min(20.0, heartbeat_remaining)
+                    ws.recv(), timeout=min(20.0, remaining)
                 )
                 last_message_time = time.monotonic()
 
             except asyncio.TimeoutError:
                 silence = time.monotonic() - last_message_time
-                heartbeat_remaining = heartbeat_deadline - time.monotonic()
                 print(
                     "DIAG SILENCE:",
                     f"{silence:.1f}s",
-                    f"heartbeat_remaining={max(0, heartbeat_remaining):.1f}s",
+                    f"receive_timeout={min(20.0, remaining):.1f}s",
                     f"ping={heartbeat['ping']}",
                     f"pong_sent={heartbeat['pong_sent']}",
                     f"pong_received={heartbeat['pong_received']}",
                 )
-                if heartbeat_remaining <= 0:
-                    raise TimeoutError(
-                        "Engine.IO server heartbeat missed."
-                    )
                 continue
 
             if msg == "2":
-                heartbeat["ping"] += 1
-                heartbeat["last_server_ping"] = time.monotonic()
-                await ws.send("3")
-                heartbeat["pong_sent"] += 1
+                await reply_to_ping(ws, heartbeat)
                 continue
 
             if msg == "3":
@@ -837,13 +861,7 @@ async def run_session(token, writer, file, state,
                             "history": [],
                         }
 
-                        merge_history_candles(
-                            history_payload,
-                            file,
-                            writer,
-                            state,
-                            counters,
-                        )
+                        accept_history(history_payload)
                         await request_next_history_page(history_data)
 
                         current = state.get("current_candle")
@@ -882,9 +900,7 @@ async def run_session(token, writer, file, state,
             payload = parse_tick_rows(msg)
 
             if event_name == "updateHistoryNewFast" and isinstance(payload, dict):
-                merge_history_candles(
-                    payload, file, writer, state, counters
-                )
+                accept_history(payload)
                 current = state.get("current_candle")
                 continue
 
@@ -923,14 +939,7 @@ async def run_session(token, writer, file, state,
                     "history": [],
                 }
 
-                merge_history_candles(
-                    history_payload,
-                    file,
-                    writer,
-                    state,
-                    counters,
-                    timestamp_offset=0,
-                )
+                accept_history(history_payload, timestamp_offset=0)
 
                 await request_next_history_page(history_data)
 
@@ -1044,7 +1053,7 @@ async def run_session(token, writer, file, state,
                     state["last_saved_minute"] = closed["minute"]
 
                 # Do not publish a partial first minute as a complete live candle.
-                if current["complete"]:
+                if ready and current["complete"]:
                     emit_live_tick(tick_time, price, current)
 
                 counters["received"] += 1
@@ -1159,7 +1168,10 @@ async def main():
                 else:
                     print("\nStarting guest feed...")
 
-                log_connection_event("CONNECTING", attempt + 1)
+                try:
+                    log_connection_event("CONNECTING", attempt + 1)
+                except OSError as log_error:
+                    print("CONNECTION LOG ERROR:", log_error, flush=True)
                 emit_status("CONNECTING", f"??????? #{attempt + 1}")
 
                 await run_session(
@@ -1179,13 +1191,16 @@ async def main():
                 # not continued using ticks from a different connection.
                 state["current_candle"] = None
                 attempt += 1
-                delay = min(2 ** (attempt - 1), MAX_RECONNECT_DELAY)
+                delay = min(2 ** min(attempt - 1, MAX_RECONNECT_DELAY.bit_length()), MAX_RECONNECT_DELAY)
 
                 emit_status(
                     "DISCONNECTED",
                     f"{type(error).__name__}: {error}"
                 )
-                log_connection_event("CONNECTION_LOST", attempt, f"{type(error).__name__}: {error}")
+                try:
+                    log_connection_event("CONNECTION_LOST", attempt, f"{type(error).__name__}: {error}")
+                except OSError as log_error:
+                    print("CONNECTION LOG ERROR:", log_error, flush=True)
                 print(
                     "\nCONNECTION LOST:",
                     type(error).__name__,
@@ -1212,6 +1227,7 @@ if __name__ == "__main__":
             type(error).__name__,
             repr(error),
         )
+
 
 
 
