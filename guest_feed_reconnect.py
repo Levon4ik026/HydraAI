@@ -34,6 +34,7 @@ PO_TIME_OFFSET_SECONDS = 7200
 MAX_TICK_AGE_SECONDS = 180
 MAX_FUTURE_SECONDS = 60
 MAX_RECONNECT_DELAY = 30
+STABLE_SESSION_SECONDS = 60
 
 
 
@@ -585,6 +586,7 @@ async def run_session(token, writer, file, state,
                 load_and_check(file.name, now=now), now
             ):
                 ready = True
+                state["ready_since"] = time.monotonic()
                 emit_status("CONNECTED", f"{ASSET}, M{PERIOD}")
 
         history_pages_requested = 0
@@ -1158,8 +1160,10 @@ async def main():
             file.flush()
 
         attempt = 0
+        retry_delay = 1
 
         while True:
+            state["ready_since"] = None
             try:
                 if attempt:
                     print(
@@ -1191,7 +1195,11 @@ async def main():
                 # not continued using ticks from a different connection.
                 state["current_candle"] = None
                 attempt += 1
-                delay = min(2 ** min(attempt - 1, MAX_RECONNECT_DELAY.bit_length()), MAX_RECONNECT_DELAY)
+                ready_since = state["ready_since"]
+                if ready_since is not None and time.monotonic() - ready_since >= STABLE_SESSION_SECONDS:
+                    retry_delay = 1
+                delay = min(retry_delay, MAX_RECONNECT_DELAY)
+                retry_delay = min(delay * 2, MAX_RECONNECT_DELAY)
 
                 emit_status(
                     "DISCONNECTED",
