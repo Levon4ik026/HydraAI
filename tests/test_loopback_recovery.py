@@ -58,3 +58,25 @@ class LoopbackRecoveryTests(unittest.TestCase):
     def test_recover_missing_minute_after_disconnect(self):
         with TemporaryDirectory() as directory:
             check_recovery(Path(directory))
+
+    def test_disconnect_visible_when_log_write_fails(self):
+        import guest_feed_reconnect as feed
+
+        def log(event, *args):
+            if event == "CONNECTION_LOST":
+                raise OSError("log unavailable")
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            with (
+                patch.object(feed, "DATA_DIR", root),
+                patch.object(feed, "CSV_PATH", root / "candles.csv"),
+                patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
+                patch.object(feed, "run_session", side_effect=TimeoutError("heartbeat")),
+                patch.object(feed, "log_connection_event", side_effect=log),
+                patch.object(feed, "emit_status") as status,
+            ):
+                with self.assertRaisesRegex(OSError, "log unavailable"):
+                    asyncio.run(feed.main())
+                self.assertEqual([call.args[0] for call in status.call_args_list],
+                                 ["CONNECTING", "DISCONNECTED"])
