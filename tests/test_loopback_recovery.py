@@ -98,6 +98,12 @@ class LoopbackRecoveryTests(unittest.TestCase):
 
             events = asyncio.Queue()
             connection_count = 0
+            connected_statuses = []
+
+            def emit_status(status, details):
+                if status == "CONNECTED":
+                    connected_statuses.append(status)
+                events.put_nowait((status, details))
 
             async def server_session(socket):
                 nonlocal connection_count
@@ -119,16 +125,18 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     # File is fresh, but this session has provided no candles.
                     await socket.wait_closed()
                     return
-                await socket.send('451-["updateHistoryNewFast"]')
-                await socket.send("2")
-                self.assertEqual(await socket.recv(), "3")
                 candles = [
                     [int(minute.timestamp()) + feed.PO_TIME_OFFSET_SECONDS, 1, 1, 1, 1]
                     for minute in minutes
                 ]
-                await socket.send(json.dumps({
-                    "asset": feed.ASSET, "period": feed.PERIOD, "candles": candles,
-                }).encode())
+                for page in (candles[:-1], candles[-1:]):
+                    await socket.send('451-["updateHistoryNewFast"]')
+                    await socket.send("2")
+                    self.assertEqual(await socket.recv(), "3")
+                    self.assertFalse(connected_statuses)
+                    await socket.send(json.dumps({
+                        "asset": feed.ASSET, "period": feed.PERIOD, "candles": page,
+                    }).encode())
                 await socket.wait_closed()
 
             async with serve(server_session, "127.0.0.1", 0) as server:
@@ -140,7 +148,7 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     patch.object(feed, "LOG_PATH", root / "connections.csv"),
                     patch.object(feed, "MAX_RECONNECT_DELAY", 0),
                     patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
-                    patch.object(feed, "emit_status", side_effect=lambda *event: events.put_nowait(event)),
+                    patch.object(feed, "emit_status", side_effect=emit_status),
                     patch.object(feed, "datetime", wraps=datetime) as clock,
                 ):
                     clock.now.return_value = boundary
