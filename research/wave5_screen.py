@@ -1618,3 +1618,41 @@ for row in front27:
 report34=dict(run=34,tested=tested34,filters=filters34,profiles=profiles34,correlations=corr34,swaps=swaps34,limitations=['daily correlation is descriptive, not causal','bounded swaps only','reused historical control','no production changes'])
 Path('research/results/loss_analysis_34.json').write_text(json.dumps(report34,indent=2))
 print(json.dumps(dict(run=34,tested=tested34,filters=filters34,correlations=len(corr34),swaps=swaps34),indent=2))
+
+
+# Stage 35: bounded iterative replacements, paired filters and inverted signals.
+pool35=list(events33)+[q['label'] for q in filters34]
+for key in list(pool35):
+ label='INV35-'+key
+ raw[label]=[(i,label,k,-d) for i,_,k,d in raw[key]]
+ p=sim8([label])
+ if min(z['stats']['wr'] for z in p[:2])>=.57 and p[0]['stats']['n']>=100 and p[1]['stats']['n']>=50: pool35.append(label)
+for key in events33:
+ variants=[q['label'] for q in filters34 if q['parent']==key]
+ if len(variants)<2: continue
+ ix=set(e[0] for e in raw[variants[1]])
+ label='PAIR35-'+key
+ raw[label]=[(i,label,k,d) for i,_,k,d in raw[variants[0]] if i in ix]
+ p=sim8([label])
+ if min(z['stats']['wr'] for z in p[:2])>=.57 and p[0]['stats']['n']>=100 and p[1]['stats']['n']>=50: pool35.append(label)
+rows35=[]
+for row in front27:
+ labels=list(row['labels']); baseline=sim8(labels); current=baseline; changes=[]; tested=0
+ for step in range(4):
+  weakest=sorted(labels,key=lambda k:min(p['stats']['wr'] for p in sim8([k])[:2]))[:10]
+  best=None
+  for old in weakest:
+   for new in pool35:
+    if new in labels: continue
+    trial=[k for k in labels if k!=old]+[new]
+    p=sim8(trial); tested+=1
+    if not all(p[j]['stats']['wr']>=current[j]['stats']['wr'] and p[j]['stats']['expectancy']>=current[j]['stats']['expectancy'] and p[j]['stats']['drawdown']<=current[j]['stats']['drawdown']+1e-8 and p[j]['stats']['loss_streak']<=current[j]['stats']['loss_streak'] and p[j]['per_day']>=current[j]['per_day'] for j in [0,1]): continue
+    score=min(p[j]['stats']['expectancy']*p[j]['per_day'] for j in [0,1])
+    if score<=min(current[j]['stats']['expectancy']*current[j]['per_day'] for j in [0,1])+1e-10: continue
+    if best is None or score>best[0]: best=(score,old,new,trial,p)
+  if best is None: break
+  _,old,new,labels,current=best; changes.append(dict(removed=old,added=new))
+ rows35.append(dict(floor=row['floor'],tested=tested,changes=changes,labels=labels,baseline=baseline,metrics=current))
+report35=dict(run=35,pool=pool35,rows=rows35,limitations=['greedy sequential swaps, not exhaustive simultaneous search','paired filters limited to two selected stage34 filters','historical control reused','no production changes'])
+Path('research/results/portfolio_35.json').write_text(json.dumps(report35,indent=2))
+print(json.dumps(report35,indent=2))
