@@ -1,0 +1,49 @@
+name: Research chain gate
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['.github/workflows/research-chain-gate.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: read
+concurrency:
+  group: research-chain-gate
+  cancel-in-progress: false
+jobs:
+  verify39:
+    runs-on: ubuntu-latest
+    timeout-minutes: 190
+    steps:
+      - name: Wait for registry run
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for i in $(seq 1 180); do
+            status=$(gh api repos/${{ github.repository }}/actions/runs/47715380837 --jq '.status')
+            if [ "$status" = completed ]; then
+              gh api repos/${{ github.repository }}/actions/runs/47715380837 > run.json
+              python -c "import json; r=json.load(open('run.json')); assert r['head_branch']=='hydra-research-wave-5' and r['conclusion']=='success', r['conclusion']"
+              exit $?
+            fi
+            sleep 60
+          done
+          exit 1
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage39-registry
+          run-id: 47715380837
+          github-token: ${{ github.token }}
+      - name: Validate registry
+        run: |
+          python - <<'PY'
+          import sqlite3, json
+          from pathlib import Path
+          p=next(Path('.').rglob('stage39.sqlite'))
+          r=json.loads(next(Path('.').rglob('stage39.json')).read_text())
+          with sqlite3.connect(p) as db:
+              assert db.execute('pragma integrity_check').fetchone()[0]=='ok'
+              assert sum(r['counts'].values()) > 0
+              assert db.execute('select count(*) from evaluations').fetchone()[0] >= sum(r['counts'].values())
+          print(r)
+          PY

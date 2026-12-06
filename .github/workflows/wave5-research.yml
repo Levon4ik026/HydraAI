@@ -2,7 +2,7 @@ name: Wave 5 historical screening
 on:
   push:
     branches: [hydra-research-wave-5]
-    paths: ['research/**', '.github/workflows/wave5-research.yml']
+    paths: ['research/wave5_screen.py', 'research/data/**']
   workflow_dispatch:
 permissions:
   contents: read
