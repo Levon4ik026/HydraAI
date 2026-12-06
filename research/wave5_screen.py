@@ -1656,3 +1656,35 @@ for row in front27:
 report35=dict(run=35,pool=pool35,rows=rows35,limitations=['greedy sequential swaps, not exhaustive simultaneous search','paired filters limited to two selected stage34 filters','historical control reused','no production changes'])
 Path('research/results/portfolio_35.json').write_text(json.dumps(report35,indent=2))
 print(json.dumps(report35,indent=2))
+
+
+# Stage 36: frozen-rule chronological diagnostics and execution sensitivity.
+rows36=[]
+for row in rows35:
+ labels=row['labels']; ev=sorted([e for key in labels for e in raw[key]],key=lambda e:(e[0],e[1]))
+ monthly={}; stress=[]
+ for delay in [0,1,2]:
+  for pip in [0,.5,1,2]:
+   parts=[]; excluded=0
+   for a,b in zip(cuts[:-1],cuts[1:]):
+    last=-1; outcomes=[]
+    for i,key,k,d in ev:
+     if i<a or i+k+delay>=b or i<last: continue
+     entry=i+1+delay; end=i+k+delay
+     if (t.iloc[end]-t.iloc[i]).total_seconds()!=(k+delay)*60: excluded+=1; continue
+     # Direction cannot be inferred from ties; use original price move otherwise.
+     original=float(delta11[k][i])
+     if original==0: 
+      if delay or pip: excluded+=1; continue
+      outcome=0.
+     else:
+      direction=d/original
+      outcome=float(np.sign(direction*(c.iloc[end]-o.iloc[entry])-pip*.0001))
+     last=end; outcomes.append(outcome)
+     if delay==0 and pip==0: monthly.setdefault(str(month19[i]),[]).append(outcome)
+    parts.append(stats(np.array(outcomes)))
+   stress.append(dict(delay=delay,adverse_pips=pip,metrics=parts,excluded=excluded))
+ rows36.append(dict(floor=row['floor'],monthly={m:stats(np.array(v)) for m,v in monthly.items()},stress=stress))
+report36=dict(run=36,rows=rows36,limitations=['frozen rules were selected using this archive; chronological diagnostics are not independent walk-forward','original ties excluded from perturbed scenarios because direction is not stored','delay shifts both entry and expiry','no production changes'])
+Path('research/results/stability_36.json').write_text(json.dumps(report36,indent=2))
+print(json.dumps(report36,indent=2))
