@@ -8,6 +8,7 @@ assert t.is_monotonic_increasing and t.is_unique
 c=x['close']; o=x['open']; h=x['high']; l=x['low']
 r=c.diff(); atr=(h-l).rolling(60).mean().replace(0,np.nan)
 trend=(c-c.rolling(120).mean())/atr
+vol=atr/atr.rolling(1440).median()
 n=len(x); cuts=[0,n//2,3*n//4,n]
 def stats(a):
  w=int((a>0).sum()); loss=int((a<0).sum()); ties=int((a==0).sum()); pnl=np.where(a>0,.92,np.where(a<0,-1.,0.))
