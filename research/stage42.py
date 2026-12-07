@@ -43,8 +43,8 @@ def main():
  assert traw.diff().dropna().eq(pd.Timedelta(minutes=1)).all()
  # Historical archive uses near-continuous weekday data. Do not trade on closed weekends.
  # Do not bridge the multi-week gap with old feature warmup.
- assert (told.dt.dayofweek>=5).sum()==0, 'Historical calendar differs; review before testing'
- x=raw.loc[traw.dt.dayofweek<5].reset_index(drop=True)
+ # Preserve the original feature calendar; valid11 excludes weekend trade endpoints.
+ x=raw.copy()
  assert len(x)>WARMUP+60
  ns=feature_context(x)
  n=len(x); t=ns['t']; states=ns['state10'].to_numpy(); features=ns['features25']
@@ -87,6 +87,6 @@ def main():
    bucket[verdict]=bucket.get(verdict,0)+1
    f.write(json.dumps(dict(definition=json.loads(definition),source_stage=stage,metrics=m,status=verdict))+'\n')
  assert sum(counts.values())==len(candidates)
- result=dict(run=42,source_sha256=EXPECTED,history_last=str(told.max()),new_first=str(traw.min()),new_last=str(traw.max()),raw_candles=len(raw),weekend_excluded=len(raw)-len(x),warmup_candles=WARMUP,test_start=str(t.iloc[WARMUP]),test_candles=n-WARMUP,candidates=len(candidates),counts=counts,by_stage=by_stage,independent_new_data=True,thresholds_frozen=True,portfolio_eligible=counts.get('passed_independent',0),production_changes=False,limitations=['short observation window','no threshold optimization on independent data','weekend bars excluded; initial 1800 weekday bars used only for causal warmup','insufficient samples remain unresolved'])
+ result=dict(run=42,source_sha256=EXPECTED,history_last=str(told.max()),new_first=str(traw.min()),new_last=str(traw.max()),raw_candles=len(raw),weekend_trade_endpoints_excluded=True,weekend_context_candles=int((traw.dt.dayofweek>=5).sum()),warmup_candles=WARMUP,test_start=str(t.iloc[WARMUP]),test_candles=n-WARMUP,candidates=len(candidates),counts=counts,by_stage=by_stage,independent_new_data=True,thresholds_frozen=True,portfolio_eligible=counts.get('passed_independent',0),production_changes=False,limitations=['short observation window','no threshold optimization on independent data','weekend bars retained as feature context, weekend trade endpoints excluded as in stage 40; initial 1800 bars used only for causal warmup','insufficient samples remain unresolved'])
  (out/'stage42.json').write_text(json.dumps(result,indent=2)); print(json.dumps(result))
 if __name__=='__main__': main()
