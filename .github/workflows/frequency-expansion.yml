@@ -1,0 +1,90 @@
+name: Research full expiry expansion
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/frequency_expansion.py', 'research/test_frequency_expansion.py', '.github/workflows/frequency-expansion.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        include:
+          - {start: 1, end: 10}
+          - {start: 11, end: 20}
+          - {start: 21, end: 30}
+          - {start: 31, end: 40}
+          - {start: 41, end: 50}
+          - {start: 51, end: 60}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - run: python -m unittest discover -s research -p test_frequency_expansion.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage40-context
+          run-id: 47870683847
+          github-token: ${{ github.token }}
+          path: context
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage39-registry
+          run-id: 47715380837
+          github-token: ${{ github.token }}
+          path: registry
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage41-results
+          run-id: 47897257244
+          github-token: ${{ github.token }}
+          path: expanded
+      - run: python research/frequency_expansion.py --start ${{ matrix.start }} --end ${{ matrix.end }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frequency-expansion-${{ matrix.start }}-${{ matrix.end }}
+          path: research/results/frequency-*
+          if-no-files-found: error
+  aggregate:
+    needs: discovery
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: frequency-expansion-*
+          path: shards
+      - name: Verify all expiry ranges and aggregate
+        run: |
+          python - <<'PY'
+          import json, pathlib, collections
+          reports=list(pathlib.Path('shards').rglob('frequency-discovery.json'))
+          assert len(reports)==6
+          seen=set()
+          counts=collections.Counter()
+          by_expiry={}
+          tested=0
+          for p in reports:
+              r=json.loads(p.read_text())
+              assert not r['holdout_read'] and r['original_gates_unchanged']
+              assert not seen.intersection(r['expiries'])
+              seen.update(r['expiries'])
+              counts.update(r['counts'])
+              tested+=r['tested']
+              by_expiry.update(r['by_expiry'])
+          assert seen==set(range(1,61))-{5,30,60}
+          assert sum(counts.values())==tested
+          result=dict(expiries=sorted(seen),tested=tested,counts=dict(counts),by_expiry=by_expiry,original_gates_unchanged=True,independent_validation=False,holdout_read=False)
+          pathlib.Path('frequency-expansion-summary.json').write_text(json.dumps(result,indent=2))
+          print(json.dumps(result))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: frequency-expansion-summary
+          path: frequency-expansion-summary.json
