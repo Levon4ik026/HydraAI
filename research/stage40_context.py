@@ -36,6 +36,7 @@ for p in [5,10,20,40,80,160]:
  features14['up_fraction%d'%p]=(r>0).rolling(p).mean()
  features14['range_ratio%d'%p]=(h-l).rolling(p).mean()/atr
  features14['body_balance%d'%p]=(c-o).rolling(p).sum()/(c-o).abs().rolling(p).sum().replace(0,np.nan)
+ features14['return_skew%d'%p]=r.rolling(p).skew()
 features15=dict(features14)
 hour15=t.dt.hour
 features15['asia_utc']=hour15.between(0,7).astype(float)
@@ -57,6 +58,7 @@ for p in [5,10,20,40,80,120]:
  features19['retracement%d'%p]=(c.rolling(p).max()-c)/atr
  features19['curvature%d'%p]=(c-c.shift(p)-(c.shift(p)-c.shift(2*p)))/atr
  features19['path_roughness%d'%p]=r.abs().rolling(p).sum()/(h.rolling(p).max()-l.rolling(p).min()).replace(0,np.nan)
+ features19['horizon_ratio%d'%p]=c.diff(p)/(c.diff(3*p).abs()+atr)
 features20={}
 for p in [5,10,20,40,80,120]:
  features20['vol_accel%d'%p]=(vol-vol.shift(p))-(vol.shift(p)-vol.shift(2*p))
