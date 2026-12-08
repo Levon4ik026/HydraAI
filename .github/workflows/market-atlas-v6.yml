@@ -1,0 +1,30 @@
+name: Research atlas V6 targeted triples
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/market_atlas_v6.py','research/test_market_atlas_v6.py','.github/workflows/market-atlas-v6.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - uses: actions/download-artifact@v4
+        with:
+          run-id: 48103058323
+          github-token: ${{ github.token }}
+          path: atlas-v4
+      - run: python -m unittest discover -s research -p 'test_market_atlas*.py' -v
+      - run: python research/market_atlas_v6.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: market-atlas-v6
+          path: research/results/atlas-v6/
+          if-no-files-found: error
