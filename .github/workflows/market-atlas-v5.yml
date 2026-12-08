@@ -1,0 +1,30 @@
+name: Research atlas V5 portfolio replay
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/market_atlas_v5.py','research/test_market_atlas_v5.py','.github/workflows/market-atlas-v5.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - uses: actions/download-artifact@v4
+        with:
+          name: market-atlas-v3
+          run-id: 48054537014
+          github-token: ${{ github.token }}
+          path: atlas-input
+      - run: python -m unittest discover -s research -p 'test_market_atlas*.py' -v
+      - run: python research/market_atlas_v5.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: market-atlas-v5
+          path: research/results/atlas-v5/
+          if-no-files-found: error
