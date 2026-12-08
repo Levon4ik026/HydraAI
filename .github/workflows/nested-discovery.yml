@@ -1,0 +1,68 @@
+name: Research nested session discovery
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/nested_discovery.py', 'research/test_nested_discovery.py', '.github/workflows/nested-discovery.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  discovery:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        fold: [0,1,2,3,4]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - run: python -m unittest discover -s research -p test_nested_discovery.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: stage40-context
+          run-id: 47870683847
+          github-token: ${{ github.token }}
+          path: context
+      - run: python -u research/nested_discovery.py --fold ${{ matrix.fold }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nested-fold-${{ matrix.fold }}
+          path: research/results/nested-discovery/
+          if-no-files-found: error
+  aggregate:
+    needs: discovery
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: nested-fold-*
+          path: folds
+      - run: |
+          PYTHONPATH=research python - <<'PY'
+          import json, pathlib, numpy as np
+          from portfolio_walkforward import metrics,passes
+          paths=sorted(pathlib.Path('folds').rglob('summary.json'))
+          reports=sorted([json.loads(p.read_text()) for p in paths],key=lambda r:r['fold'])
+          assert [r['fold'] for r in reports]==list(range(5))
+          assert all(r['expiries']==list(range(1,61)) and not r['holdout_read'] for r in reports)
+          moves=np.concatenate([np.load(p.with_name('forward-moves.npy')) for p in paths])
+          days=sum(r['forward_days'] for r in reports)
+          m=metrics(moves)
+          r=dict(folds=reports,combined_metrics=m,days=days,trades_per_weekday=len(moves)/days,passed_folds=sum(x['passed'] for x in reports),target_met=len(moves)/days>=15,independent_validation=False,production_changes=False)
+          pathlib.Path('nested-summary.json').write_text(json.dumps(r,indent=2))
+          print(json.dumps(r))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nested-discovery-summary
+          path: nested-summary.json
