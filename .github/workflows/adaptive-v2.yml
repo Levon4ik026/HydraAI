@@ -1,0 +1,55 @@
+name: Adaptive research V2
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/adaptive_v2.py','research/test_market_atlas_adaptive_v2.py','.github/workflows/adaptive-v2.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  specialists:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [mtf, sequence, specialists]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3 scikit-learn==1.6.1
+      - run: python -m unittest discover -s research -p 'test_market_atlas*.py' -v
+      - run: python research/adaptive_v2.py ${{ matrix.mode }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adaptive-v2-${{ matrix.mode }}
+          path: research/results/adaptive-v2/${{ matrix.mode }}/
+          if-no-files-found: error
+  optimizer:
+    needs: specialists
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3 scikit-learn==1.6.1
+      - uses: actions/download-artifact@v4
+        with:
+          name: adaptive-v2-mtf
+          path: adaptive-input/mtf
+      - uses: actions/download-artifact@v4
+        with:
+          name: adaptive-v2-sequence
+          path: adaptive-input/sequence
+      - uses: actions/download-artifact@v4
+        with:
+          name: adaptive-v2-specialists
+          path: adaptive-input/specialists
+      - run: python research/adaptive_v2.py optimizer
+      - uses: actions/upload-artifact@v4
+        with:
+          name: adaptive-v2-optimizer
+          path: research/results/adaptive-v2/optimizer/
+          if-no-files-found: error
