@@ -21,7 +21,7 @@ def main():
     coverage=[]
     for h in range(24):
         ix=[i for i in events if i<end and hours[i]==h]
-        coverage.append(dict(hour=h,unique_signal_minutes=len(ix),free_signal_minutes=sum(bool(free[i]) for i in ix),raw_signals=sum(len(events[i]) for i in ix),baseline_trades=sum(hours[i]==h for i,k,d,r in chosen)))
+        coverage.append(dict(hour=h,unique_signal_minutes=len(ix),free_signal_minutes=sum(bool(free[i]) for i in ix),raw_signals=sum(len(events[i]) for i in ix),baseline_trades=int(sum(hours[i]==h for i,k,d,r in chosen))))
     # Full registry marginal replay; selection only on training.
     by={}
     for i,rs in events.items():
