@@ -1,0 +1,23 @@
+name: Strategy Library SL4 market situation matching
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/strategy_library_sl4.py','research/test_market_atlas_strategy_library_sl4.py','.github/workflows/strategy-library-sl4.yml']
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: pip install pandas==2.2.3 numpy==2.1.3 scikit-learn==1.6.1
+      - run: python -m unittest discover -s research -p 'test_market_atlas*.py' -v
+      - run: python research/strategy_library_sl4.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: strategy-library-sl4
+          path: research/results/strategy-library-sl4/
+          if-no-files-found: error
