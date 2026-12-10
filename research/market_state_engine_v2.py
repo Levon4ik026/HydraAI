@@ -22,7 +22,7 @@ def layers(x,t,labels,catalog,eligible):
     segment=(t.diff().ne(pd.Timedelta(minutes=1))|t.dt.dayofweek.ge(5)).cumsum().to_numpy()
     prior=np.r_[False,eligible[:-1]] & eligible & np.r_[False,segment[1:]==segment[:-1]]
     def previous(a):
-        return np.where(prior,np.r_['unknown',a[:-1]],'unknown')
+        return np.where(prior,np.concatenate((np.array(['unknown'],dtype=object),a[:-1])),'unknown')
     regime=previous(exclusive(labels,REGIMES,eligible))
     width=previous(exclusive(labels,WIDTHS,eligible))
     volatility=previous(exclusive(labels,VOLS,eligible))
