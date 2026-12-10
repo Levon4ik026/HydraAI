@@ -1,0 +1,513 @@
+{
+  "version": "SL1-initial",
+  "scope": "EURUSD non-OTC, existing historical M1 data; research only",
+  "evidence_legend": {
+    "A": "published empirical FX effect, not validated fixed-expiry strategy",
+    "B": "published technical rule or pattern; evidence may be on other assets; Hydra adaptation explicitly separate"
+  },
+  "sources": {
+    "fix": "https://www.bankofcanada.ca/2021/10/staff-working-paper-2021-48/",
+    "fixpub": "https://onlinelibrary.wiley.com/doi/10.1111/jofi.13306",
+    "session": "https://www.snb.ch/fr/publications/research/working-papers/2011/working_paper_2011_04",
+    "levels": "https://www.newyorkfed.org/research/epr/00v06n2/0007osle.html",
+    "orders": "https://www.newyorkfed.org/research/staff_reports/sr125",
+    "cascade": "https://www.newyorkfed.org/research/staff_reports/sr150.html",
+    "orb": "https://www.sciencedirect.com/science/article/pii/S1544612312000438",
+    "fxrules": "https://www.sciencedirect.com/science/article/pii/S1042444X23000270",
+    "squeeze": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/bollinger-band-squeeze",
+    "nr": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/narrow-range-day-nr7",
+    "rsi": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/rsi-2",
+    "ma": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/moving-average-trading-strategies",
+    "cci": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/cci-correction",
+    "moving": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/moving-momentum",
+    "stoch": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/stochastic-pop-and-drop",
+    "super": "https://www.tradingview.com/support/solutions/43000645068-supertrend-strategy/",
+    "keltner": "https://www.tradingview.com/support/solutions/43000644929-keltner-channels-strategy/",
+    "ichimoku": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/ichimoku-cloud-trading-strategies",
+    "bb": "https://chartschool.stockcharts.com/table-of-contents/technical-indicators-and-overlays/technical-overlays/bollinger-bands",
+    "patterns": "https://chartschool.stockcharts.com/table-of-contents/chart-analysis/chart-patterns",
+    "flags": "https://chartschool.stockcharts.com/table-of-contents/chart-analysis/chart-patterns/flag-pennant",
+    "double": "https://chartschool.stockcharts.com/table-of-contents/chart-analysis/chart-patterns/double-top-reversal",
+    "rectangle": "https://chartschool.stockcharts.com/table-of-contents/chart-analysis/chart-patterns/rectangle",
+    "donchian": "https://chartschool.stockcharts.com/table-of-contents/overview/donchian-trading-guidelines",
+    "connors": "https://chartschool.stockcharts.com/table-of-contents/technical-indicators-and-overlays/connorsrsi",
+    "gap": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/gap-trading-strategies",
+    "harmonic": "https://chartschool.stockcharts.com/table-of-contents/trading-strategies-and-models/trading-strategies/harmonic-patterns"
+  },
+  "entries": [
+    {
+      "id": "FX01",
+      "name": "FX benchmark fixing reversal",
+      "atlas_family": "session",
+      "cluster": "fixing reversal",
+      "evidence": "A",
+      "source_keys": [
+        "fix",
+        "fixpub"
+      ],
+      "source_summary": "Published FX effect: USD strength before and weakness after benchmark fixes.",
+      "hydra_candidate": "Use official historical fix clocks with IANA time zones and holiday checks; define pre/post entry windows from paper before running.",
+      "limitations": "Needs precise fix schedule verification; distinguish fixing event from publication time.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX02",
+      "name": "Local-session currency drift",
+      "atlas_family": "session",
+      "cluster": "session drift",
+      "evidence": "A",
+      "source_keys": [
+        "session"
+      ],
+      "source_summary": "Study reports systematic local-session currency depreciation.",
+      "hydra_candidate": "Define local EUR and US sessions from paper; test EURUSD PUT and CALL respectively; use DST-aware clocks.",
+      "limitations": "Obtain exact session definitions; prior fixed UTC cycles are not replication.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX03",
+      "name": "Support/resistance reaction",
+      "atlas_family": "level",
+      "cluster": "level rejection",
+      "evidence": "A",
+      "source_keys": [
+        "levels",
+        "orders"
+      ],
+      "source_summary": "Published FX evidence for reactions at levels.",
+      "hydra_candidate": "Use only known levels; round-price and prior-session extremes are proxy levels, not published dealer levels.",
+      "limitations": "Dealer forecasts unavailable; proxy only.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX04",
+      "name": "Round-number price cascade",
+      "atlas_family": "breakout",
+      "cluster": "level continuation",
+      "evidence": "A",
+      "source_keys": [
+        "cascade",
+        "orders"
+      ],
+      "source_summary": "FX stop-order clustering associated with accelerating moves.",
+      "hydra_candidate": "Detect close through a predeclared round-price level with prior approach; no order-book claim.",
+      "limitations": "OHLC proxy; actual stop orders unavailable.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX05",
+      "name": "Opening range breakout",
+      "atlas_family": "breakout",
+      "cluster": "session breakout",
+      "evidence": "B",
+      "source_keys": [
+        "orb"
+      ],
+      "source_summary": "Trading rule studied on crude oil futures; not FX proof.",
+      "hydra_candidate": "Freeze first 30 minutes of local London/New York window; first close beyond range; no re-entry until next session.",
+      "limitations": "30-minute/session settings are Hydra adaptations, not paper replication.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX06",
+      "name": "Donchian breakout",
+      "atlas_family": "breakout",
+      "cluster": "channel breakout",
+      "evidence": "B",
+      "source_keys": [
+        "donchian",
+        "fxrules"
+      ],
+      "source_summary": "Breakout family; prior high/low defines entry.",
+      "hydra_candidate": "Closed M5 breakout of prior 20 complete M5 bars, symmetric; one event on crossing.",
+      "limitations": "Adapted intraday scale; overlaps Atlas breakout_observed.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX07",
+      "name": "EMA crossover",
+      "atlas_family": "trend",
+      "cluster": "MA trend change",
+      "evidence": "B",
+      "source_keys": [
+        "ma"
+      ],
+      "source_summary": "Moving-average crossover entry.",
+      "hydra_candidate": "Closed M5 EMA 5 crosses 13, with EMA 8 alignment; symmetric.",
+      "limitations": "Adapted 5-8-13 variant; trend change not generic bullish state.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX08",
+      "name": "Moving-average pullback",
+      "atlas_family": "correction",
+      "cluster": "trend pullback",
+      "evidence": "B",
+      "source_keys": [
+        "ma"
+      ],
+      "source_summary": "MA as dynamic support/resistance.",
+      "hydra_candidate": "Closed M5 EMA20 above EMA50; pullback touches EMA20 then closes back above; mirror short.",
+      "limitations": "Adaptation; test separately from crossover.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX09",
+      "name": "Supertrend flip",
+      "atlas_family": "transition",
+      "cluster": "ATR trend change",
+      "evidence": "B",
+      "source_keys": [
+        "super"
+      ],
+      "source_summary": "Supertrend indicator state transition.",
+      "hydra_candidate": "Closed M5 ATR10 factor3 flip; one entry at flip.",
+      "limitations": "Conventional settings chosen for preregistration, not evidence.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX10",
+      "name": "Ichimoku cloud trend entry",
+      "atlas_family": "trend",
+      "cluster": "cloud breakout",
+      "evidence": "B",
+      "source_keys": [
+        "ichimoku"
+      ],
+      "source_summary": "Cloud trend context with conversion/base signals.",
+      "hydra_candidate": "Closed M5 9/26/52 settings; conversion crosses base in trend above visible cloud; mirror short.",
+      "limitations": "Use correctly shifted visible cloud, never future values.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX11",
+      "name": "Connors RSI(2)",
+      "atlas_family": "correction",
+      "cluster": "oscillator pullback",
+      "evidence": "B",
+      "source_keys": [
+        "rsi"
+      ],
+      "source_summary": "Short-period RSI correction within longer trend.",
+      "hydra_candidate": "Closed M5 close above SMA200 and RSI2 below 5; short below SMA200 and RSI2 above95; enter first qualifying bar.",
+      "limitations": "Intraday transfer from securities; fixed expiry replaces original exits.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX12",
+      "name": "CCI Correction",
+      "atlas_family": "correction",
+      "cluster": "oscillator pullback",
+      "evidence": "B",
+      "source_keys": [
+        "cci"
+      ],
+      "source_summary": "Higher-timeframe CCI bias followed by corrective recovery.",
+      "hydra_candidate": "Closed M30 CCI20 trend bias; M5 CCI20 correction and recross of opposite threshold.",
+      "limitations": "Freeze exact bias state and recross before test; adaptation of weekly/daily setup.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX13",
+      "name": "Moving Momentum",
+      "atlas_family": "correction",
+      "cluster": "trend pullback",
+      "evidence": "B",
+      "source_keys": [
+        "moving"
+      ],
+      "source_summary": "Trend, correction, and resumption sequence.",
+      "hydra_candidate": "Implement source trend filter, stochastic correction and momentum confirmation on closed M5; exact spec pending.",
+      "limitations": "Do not invent source settings; overlaps oscillator pullback cluster.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX14",
+      "name": "Bollinger band mean reversion",
+      "atlas_family": "range",
+      "cluster": "band rejection",
+      "evidence": "B",
+      "source_keys": [
+        "bb",
+        "fxrules"
+      ],
+      "source_summary": "Band deviation/re-entry concept.",
+      "hydra_candidate": "In neutral/low-directionality Atlas context, close outside BB20/2 then back inside; fade excursion.",
+      "limitations": "Specific entry is proposed adaptation, not claimed author rule.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX15",
+      "name": "Bollinger squeeze breakout",
+      "atlas_family": "compression",
+      "cluster": "volatility release",
+      "evidence": "B",
+      "source_keys": [
+        "squeeze"
+      ],
+      "source_summary": "Low bandwidth followed by expansion/breakout.",
+      "hydra_candidate": "Closed M5 BB20/2 bandwidth lowest of 120 bars before first close outside band.",
+      "limitations": "120-bar adaptation; only past bandwidth.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX16",
+      "name": "NR7 breakout",
+      "atlas_family": "compression",
+      "cluster": "volatility release",
+      "evidence": "B",
+      "source_keys": [
+        "nr"
+      ],
+      "source_summary": "Crabel narrow-range setup.",
+      "hydra_candidate": "Completed M15 bar narrower than previous six; subsequent close breaks its extreme; expire setup after next M15.",
+      "limitations": "Daily to intraday transfer; NR4 considered same cluster, not separate independent strategy.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX17",
+      "name": "Keltner channel breakout",
+      "atlas_family": "breakout",
+      "cluster": "channel breakout",
+      "evidence": "B",
+      "source_keys": [
+        "keltner"
+      ],
+      "source_summary": "Channel-based breakout rule.",
+      "hydra_candidate": "Closed M5 EMA20 plus/minus 2 ATR20; enter first outside close.",
+      "limitations": "Parameters proposed for research, not original verified rules.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX18",
+      "name": "Stochastic Pop and Drop",
+      "atlas_family": "impulse",
+      "cluster": "range momentum",
+      "evidence": "B",
+      "source_keys": [
+        "stoch"
+      ],
+      "source_summary": "ADX context plus stochastic breakout.",
+      "hydra_candidate": "Closed M5 ADX14 low and stochastic14 crossing 80 or20; exact source filters to verify.",
+      "limitations": "Volume-dependent confirmation unavailable; mark OHLC adaptation.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX19",
+      "name": "ConnorsRSI extreme reversion",
+      "atlas_family": "range",
+      "cluster": "oscillator reversion",
+      "evidence": "B",
+      "source_keys": [
+        "connors"
+      ],
+      "source_summary": "Composite short-term overextension measure.",
+      "hydra_candidate": "Closed M5 ConnorsRSI(3,2,100) extreme then recross 10/90 in range context.",
+      "limitations": "Proposed entry logic, not sourced complete strategy.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX20",
+      "name": "Double top/bottom reversal",
+      "atlas_family": "reversal",
+      "cluster": "confirmed pivot reversal",
+      "evidence": "B",
+      "source_keys": [
+        "double",
+        "patterns"
+      ],
+      "source_summary": "Two-extreme reversal with confirmation.",
+      "hydra_candidate": "Confirmed pivots with fixed tolerance and intervening neckline break; enter only after neckline close.",
+      "limitations": "Specify pivot confirmation lag before implementation.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX21",
+      "name": "Head and shoulders reversal",
+      "atlas_family": "reversal",
+      "cluster": "confirmed pivot reversal",
+      "evidence": "B",
+      "source_keys": [
+        "patterns"
+      ],
+      "source_summary": "Three-peak structure with neckline confirmation.",
+      "hydra_candidate": "Use confirmed swing points; head above shoulders; neckline close break; mirrored inverse.",
+      "limitations": "Geometry tolerances pending; not counted independent of other pivot patterns.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX22",
+      "name": "Flag/pennant continuation",
+      "atlas_family": "impulse",
+      "cluster": "impulse continuation",
+      "evidence": "B",
+      "source_keys": [
+        "flags"
+      ],
+      "source_summary": "Impulse followed by compact countertrend consolidation.",
+      "hydra_candidate": "Detect predefined impulse, bounded pullback, close out of correction channel in impulse direction.",
+      "limitations": "Formal geometry and thresholds pending.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX23",
+      "name": "Rectangle breakout",
+      "atlas_family": "breakout",
+      "cluster": "channel breakout",
+      "evidence": "B",
+      "source_keys": [
+        "rectangle"
+      ],
+      "source_summary": "Horizontal consolidation and breakout.",
+      "hydra_candidate": "Confirmed range with repeated touches, then first close outside boundary.",
+      "limitations": "Touches and tolerance must be frozen; overlaps Donchian.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX24",
+      "name": "Rectangle rejection",
+      "atlas_family": "range",
+      "cluster": "level rejection",
+      "evidence": "B",
+      "source_keys": [
+        "rectangle",
+        "levels"
+      ],
+      "source_summary": "Range-boundary reaction concept.",
+      "hydra_candidate": "In confirmed rectangle, wick crosses boundary and close re-enters; fade move.",
+      "limitations": "OHLC adaptation; shares cluster with support/resistance.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX25",
+      "name": "Triangle breakout",
+      "atlas_family": "compression",
+      "cluster": "volatility release",
+      "evidence": "B",
+      "source_keys": [
+        "patterns"
+      ],
+      "source_summary": "Converging swing extremes followed by breakout.",
+      "hydra_candidate": "Confirmed decreasing highs/increasing lows; close outside projected boundary.",
+      "limitations": "Freeze pivot lag and line construction.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX26",
+      "name": "Wedge reversal",
+      "atlas_family": "reversal",
+      "cluster": "confirmed pivot reversal",
+      "evidence": "B",
+      "source_keys": [
+        "patterns"
+      ],
+      "source_summary": "Converging directional structure and opposite breakout.",
+      "hydra_candidate": "Confirmed swing lines slope together and converge; close beyond opposite line.",
+      "limitations": "Geometry pending; avoid hindsight trendline selection.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX27",
+      "name": "Harmonic reversal",
+      "atlas_family": "reversal",
+      "cluster": "confirmed pivot reversal",
+      "evidence": "B",
+      "source_keys": [
+        "harmonic"
+      ],
+      "source_summary": "Ratio-constrained swing structure.",
+      "hydra_candidate": "Select one published pattern and fixed tolerances; enter only after final pivot confirmation.",
+      "limitations": "Not ready for test until exact source ratios and timing verified.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX28",
+      "name": "Gap continuation/reversion",
+      "atlas_family": "anomaly",
+      "cluster": "session gap",
+      "evidence": "B",
+      "source_keys": [
+        "gap"
+      ],
+      "source_summary": "Gap-based rules relative to prior session.",
+      "hydra_candidate": "Only genuine market reopening gaps, never missing-data gaps; compare source-defined continuation/fade.",
+      "limitations": "Blocked until archive gap provenance verified; not synthetic gaps.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX29",
+      "name": "Failed-breakout reclaim",
+      "atlas_family": "breakout",
+      "cluster": "level rejection",
+      "evidence": "B",
+      "source_keys": [
+        "levels",
+        "orders",
+        "rectangle"
+      ],
+      "source_summary": "Level reaction motivation, not an exact published system.",
+      "hydra_candidate": "Prior 20 completed M5 high/low swept and close back inside, fade; distinguish wick sweep from close-and-reclaim.",
+      "limitations": "Hydra adaptation; overlaps prior sweep/reclaim and Atlas; audit before retest.",
+      "status": "catalogued_not_backtested"
+    },
+    {
+      "id": "FX30",
+      "name": "Filter rule directional continuation",
+      "atlas_family": "trend",
+      "cluster": "price threshold",
+      "evidence": "B",
+      "source_keys": [
+        "fxrules"
+      ],
+      "source_summary": "FX literature tests filter-rule family.",
+      "hydra_candidate": "Specify fixed directional price excursion and first threshold crossing on closed bars after retrieving precise source rule.",
+      "limitations": "Not ready for test until exact rule extracted.",
+      "status": "catalogued_not_backtested"
+    }
+  ],
+  "existing": [
+    {
+      "id": "HYDRA-V8",
+      "run": 48230788834,
+      "rank_prefix": 2,
+      "trades": 438,
+      "wins": 308,
+      "frequency": 1.28,
+      "wr": 0.7031963470319634,
+      "status": "historical_reference_only"
+    },
+    {
+      "id": "HYDRA-V15",
+      "run": 48288439094,
+      "registry_ranks": [
+        840,
+        873
+      ],
+      "trades": 254,
+      "wins": 199,
+      "frequency": 0.74,
+      "wr": 0.7834645669291339,
+      "status": "historical_reference_only"
+    },
+    {
+      "id": "HYDRA-V7",
+      "run": 48148976537,
+      "trades": 3306,
+      "wins": 1900,
+      "frequency": 9.7,
+      "wr": 0.5747126436781609,
+      "status": "frequency_reference_not_admitted"
+    }
+  ],
+  "constraints": [
+    "no new quote collection",
+    "closed bars only; avoid future pivot confirmation",
+    "one open position in portfolio replay",
+    "historical archive reused; no independent admission",
+    "keep original gates and additional 2-pip sensitivity",
+    "no parameter grid fishing; freeze rules, small horizon choices justified by source and scale before running",
+    "do not count correlated variants as independent",
+    "source evidence is not fixed-expiry profitability"
+  ],
+  "next_step": "Complete source specifications for each chosen concept, compare overlap against prior Atlas masks and freeze initial test protocol. Then run research replay. No production changes."
+}
