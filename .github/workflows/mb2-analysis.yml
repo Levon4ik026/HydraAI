@@ -1,0 +1,25 @@
+name: MB2 saved map analysis
+on:
+  push:
+    branches: [hydra-research-wave-5]
+    paths: ['research/mb2_analysis.py','.github/workflows/mb2-analysis.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: market-behavior-mb2
+          run-id: 48658173031
+          github-token: ${{ github.token }}
+          path: mb2-input
+      - run: python research/mb2_analysis.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mb2-analysis
+          path: research/results/mb2-analysis/
+          if-no-files-found: error
