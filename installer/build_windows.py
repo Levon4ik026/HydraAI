@@ -58,7 +58,7 @@ def build_archive(output, wheels):
     }
     with ZipFile(output, "w", compression=ZIP_DEFLATED, compresslevel=9) as package:
         for relative in FILES:
-            data = (ROOT / relative).read_bytes()
+            data = (ROOT / relative).read_bytes().replace(b"\r\n", b"\n")
             manifest["files"][relative] = sha(data)
             package.writestr("payload/" + relative, data)
         data = LAUNCHER.replace("\n", "\r\n").encode("ascii")
@@ -68,10 +68,10 @@ def build_archive(output, wheels):
             data = (wheels / filename).read_bytes()
             manifest["wheels"][filename] = sha(data)
             package.writestr("wheels/" + filename, data, compress_type=ZIP_STORED)
-        verify = (ROOT / "installer/verify_installation.py").read_bytes()
+        verify = (ROOT / "installer/verify_installation.py").read_bytes().replace(b"\r\n", b"\n")
         manifest["checks"] = sha(verify)
         package.writestr("verify.py", verify)
-        package.writestr("install.py", (ROOT / "installer/install.py").read_bytes())
+        package.writestr("install.py", (ROOT / "installer/install.py").read_bytes().replace(b"\r\n", b"\n"))
         package.writestr("manifest.json", json.dumps(manifest, indent=2))
 
 

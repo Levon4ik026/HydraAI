@@ -33,4 +33,4 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
     args.output.write_text(json.dumps(freeze(args.artifacts), separators=(",", ":")) + "\n",
-                           encoding="utf-8")
+                           encoding="utf-8", newline="\n")

@@ -29,7 +29,7 @@ class Candidate:
 
 @lru_cache(maxsize=1)
 def candidates():
-    payload = REGISTRY_PATH.read_bytes()
+    payload = REGISTRY_PATH.read_bytes().replace(b"\r\n", b"\n")
     if hashlib.sha256(payload).hexdigest() != REGISTRY_SHA256:
         raise ValueError("V7 candidate registry failed its integrity check")
     rows = json.loads(payload)
