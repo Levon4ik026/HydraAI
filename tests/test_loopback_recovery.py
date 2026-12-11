@@ -16,6 +16,7 @@ from websockets.asyncio.server import serve
 from guest_feed_reconnect import merge_history_candles
 from hydra_data_quality import completed_window_ready, load_and_check
 from hydra_demo.candle_archive import CandleArchive
+from hydra_demo.feed_status import ready_session
 
 
 def check_recovery(tmp_path):
@@ -96,23 +97,43 @@ class LoopbackRecoveryTests(unittest.TestCase):
     def test_ready_session_receives_close_without_status(self):
         self.check_collector_retry(empty_close=True)
 
-    def check_collector_retry(self, *, roll_minute=False, interrupt_history=False, empty_close=False):
+    def test_collector_reconciles_113_candles_before_publishing_ready(self):
+        self.check_collector_retry(revision_conflicts=True)
+
+    def check_collector_retry(self, *, roll_minute=False, interrupt_history=False, empty_close=False,
+                              revision_conflicts=False):
         boundary = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
         minutes = [boundary - timedelta(minutes=i) for i in range(275, 0, -1)]
 
         async def run(root):
-            path = root / "candles.csv"
+            path = root / "eurusd_guest_candles.csv"
+            marker = root / "session.json"
+            original_emit_status = feed.emit_status
             with CandleArchive(path) as archive:
                 archive.replace_rows([
+                    dict(datetime_utc=minute.isoformat(), open=1, high=2, low=1, close=2)
+                    if revision_conflicts and i >= 162 else
                     dict(datetime_utc=minute.isoformat(), open=1, high=1, low=1, close=1)
-                    for minute in minutes
+                    for i, minute in enumerate(minutes)
                 ])
+
+            if revision_conflicts:
+                journal = root / "candle_revision_log.csv"
+                journal.write_text("datetime_utc,field,old_value,server_value\n" + "".join(
+                    f"{minute.isoformat()},close,2,1\n" for minute in minutes[-113:]
+                ), encoding="utf-8")
+                # The last row also has the encoding error from the previous release.
+                original = path.read_bytes()
+                last = minutes[-1].isoformat().encode()
+                path.write_bytes(original.replace(last, b"\xef\xbb\xbf" + last))
 
             events = asyncio.Queue()
             connection_count = 0
             connected_statuses = []
 
             def emit_status(status, details):
+                original_emit_status(status, details)
+                self.assertEqual(ready_session() is not None, status == "CONNECTED")
                 if status == "CONNECTED":
                     connected_statuses.append(status)
                 events.put_nowait((status, details))
@@ -153,6 +174,20 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     await socket.send("2")
                     self.assertEqual(await socket.recv(), "3")
 
+                if revision_conflicts:
+                    # Use the paginated binary event reported by the real collector.
+                    for page in (minutes[-150:], minutes[:-150]):
+                        self.assertFalse(connected_statuses)
+                        await socket.send('451-["loadHistoryPeriodFast"]')
+                        await socket.send(json.dumps(dict(asset=feed.ASSET, period=feed.PERIOD, data=[
+                            dict(time=int(minute.timestamp()), open=1, high=1, low=1, close=1)
+                            for minute in page
+                        ])).encode())
+                        request = await socket.recv()
+                        self.assertEqual(json.loads(request[2:])[0], "loadHistoryPeriod")
+                    await socket.wait_closed()
+                    return
+
                 if interrupt_history:
                     if first_session:
                         await send_page(candles[:-1])
@@ -181,7 +216,8 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     patch.object(feed, "CSV_PATH", path),
                     patch.object(feed, "LOG_PATH", root / "connections.csv"),
                     patch.object(feed, "MAX_RECONNECT_DELAY", 0),
-                    patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture"}),
+                    patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture",
+                                                 "HYDRA_V7_FEED_MARKER": str(marker)}),
                     patch.object(feed, "emit_status", side_effect=emit_status),
                     patch.object(feed, "datetime", wraps=datetime) as clock,
                 ):
@@ -201,6 +237,19 @@ class LoopbackRecoveryTests(unittest.TestCase):
                             "received 1005" if empty_close else "heartbeat missed",
                             observed[4][1],
                         )
+                        if revision_conflicts:
+                            restored = load_and_check(path, now=boundary)
+                            self.assertTrue(completed_window_ready(restored, boundary))
+                            self.assertEqual(restored["report"]["revision_conflict_minutes"], 0)
+                            self.assertEqual({bar["close"] for bar in restored["candles"]}, {1})
+                            self.assertEqual(len(list(root.glob("*.csv.bak"))), 1)
+                            with journal.open(newline="", encoding="utf-8") as stream:
+                                audit = list(csv.DictReader(stream))
+                            self.assertEqual(
+                                len({entry["datetime_utc"] for entry in audit
+                                     if entry["old_value"] == "2" and entry["confirmed_value"] == "1"}),
+                                113,
+                            )
                     finally:
                         task.cancel()
                         with self.assertRaises(asyncio.CancelledError):

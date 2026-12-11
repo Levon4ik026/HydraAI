@@ -47,6 +47,64 @@ def repair_timestamp_bom(path):
     return count
 
 
+REVISION_FIELDS = ("datetime_utc", "field", "old_value", "server_value", "confirmed_value")
+
+
+def revision_log_path(archive_path):
+    path = Path(archive_path)
+    name = "candle_revision_log.csv" if path.name == "eurusd_guest_candles.csv" else path.stem + "_revision_log.csv"
+    return path.with_name(name)
+
+
+def record_revisions(archive_path, changes, confirmed):
+    """Keep prior values and publish which server values the CSV must match."""
+    path = revision_log_path(archive_path)
+    if not changes and (not confirmed or not path.is_file()):
+        return
+    records = []
+    if path.is_file():
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if not set(REVISION_FIELDS[:-1]).issubset(reader.fieldnames or []):
+                raise ValueError("Invalid candle revision log header")
+            records = [
+                {field: row.get(field, "") for field in REVISION_FIELDS}
+                for row in reader
+            ]
+    changed = bool(changes)
+    records.extend(changes)
+    if confirmed:
+        from datetime import datetime, timezone
+
+        for row in records:
+            stamp = datetime.fromisoformat(row["datetime_utc"])
+            if stamp.utcoffset() is None:
+                raise ValueError("Revision timestamp lacks timezone")
+            bar = confirmed.get(stamp.astimezone(timezone.utc))
+            if bar is not None and row.get("confirmed_value") != bar[row["field"]]:
+                row["confirmed_value"] = bar[row["field"]]
+                changed = True
+    if not changed:
+        return
+
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", newline="", dir=path.parent,
+            prefix=path.stem + "-", suffix=".tmp", delete=False,
+        ) as stream:
+            temporary = Path(stream.name)
+            writer = csv.DictWriter(stream, fieldnames=REVISION_FIELDS)
+            writer.writeheader()
+            writer.writerows(records)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
+
+
 class CandleArchive:
     """Keep the CSV writer interface while replacing full snapshots atomically.
 

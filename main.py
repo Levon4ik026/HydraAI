@@ -12,7 +12,7 @@ from hydra_demo.v7_dependencies import load as load_v7_dependencies
 
 load_v7_dependencies()
 
-from hydra_data_quality import load_and_check, completed_window_ready
+from hydra_data_quality import load_and_check, completed_window_ready, LIVE_CONTEXT_MINUTES
 from hydra_demo.offline_quality import load_and_check as load_offline_archive
 from hydra_demo.process_lock import process_lock
 from hydra_demo.v7 import evaluate, candidates
@@ -458,7 +458,7 @@ class HydraWindow(QMainWindow):
             if self.connection_status == "STOPPED":
                 self.refresh_offline_history()
                 return
-            q = load_and_check(DATA)
+            q = load_and_check(DATA, revision_window=LIVE_CONTEXT_MINUTES)
             self.last_quality = q
             report = q["report"]
             self.candles_count.set(report["rows_total"], "Строк в CSV демопотока")
@@ -644,7 +644,7 @@ class HydraWindow(QMainWindow):
         try:
             if not completed_window_ready(self.last_quality, now):
                 # The collector flushes the closed candle before emitting a tick.
-                self.last_quality = load_and_check(DATA, now=now)
+                self.last_quality = load_and_check(DATA, now=now, revision_window=LIVE_CONTEXT_MINUTES)
             if not completed_window_ready(self.last_quality, now):
                 return
             self.last_live_signal_minute = entry

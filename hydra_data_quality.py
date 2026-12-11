@@ -4,10 +4,13 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from hydra_demo.candle_archive import revision_log_path
+
 
 MAX_CANDLE_AGE_MINUTES = 3
 EXPECTED_INTERVAL_MINUTES = 1
 FUTURE_TOLERANCE_SECONDS = 60
+LIVE_CONTEXT_MINUTES = 299
 
 
 def parse_candle(row):
@@ -63,7 +66,7 @@ def parse_candle(row):
         return None
 
 
-def load_and_check(csv_path, now=None):
+def load_and_check(csv_path, now=None, *, revision_window=None):
     """
     Загружает и проверяет историю свечей.
 
@@ -93,6 +96,7 @@ def load_and_check(csv_path, now=None):
         "duplicates": 0,
         "conflicting_duplicates": 0,
         "revision_conflict_minutes": 0,
+        "older_revision_conflict_minutes": 0,
         "gaps": [],
         "latest_age_seconds": None,
         "latest_candle_utc": None,
@@ -204,12 +208,12 @@ def load_and_check(csv_path, now=None):
 
     # The legacy collector retains original OHLC and records conflicting
     # server revisions separately. Never silently trust those minutes.
-    revision_path = (path.with_name("candle_revision_log.csv")
-                     if path.name == "eurusd_guest_candles.csv"
-                     else path.with_name(path.stem + "_revision_log.csv"))
+    revision_path = revision_log_path(path)
     try:
         if revision_path.exists():
             conflicts = set()
+            oldest_required = (now.replace(second=0, microsecond=0) - timedelta(minutes=revision_window)
+                               if revision_window is not None else None)
             with revision_path.open("r", encoding="utf-8-sig", newline="") as stream:
                 reader = csv.DictReader(stream)
                 required = {"datetime_utc", "field", "old_value", "server_value"}
@@ -225,10 +229,18 @@ def load_and_check(csv_path, now=None):
                     old, new = Decimal(row["old_value"]), Decimal(row["server_value"])
                     if not all(v.is_finite() and v > 0 for v in (old, new)):
                         raise ValueError("Invalid revision price")
+                    confirmed = row.get("confirmed_value") or None
+                    if confirmed:
+                        confirmed = Decimal(confirmed)
+                        if not confirmed.is_finite() or confirmed <= 0:
+                            raise ValueError("Invalid confirmed revision price")
                     if old != new and stamp in unique:
-                        conflicts.add(stamp)
-            report["revision_conflict_minutes"] = len(conflicts)
-            if conflicts:
+                        if confirmed is None or unique[stamp][row["field"]] != confirmed:
+                            conflicts.add(stamp)
+            active = {stamp for stamp in conflicts if oldest_required is None or stamp >= oldest_required}
+            report["revision_conflict_minutes"] = len(active)
+            report["older_revision_conflict_minutes"] = len(conflicts) - len(active)
+            if active:
                 report["errors"].append("Unresolved OHLC revisions in this candle archive.")
                 return result("INVALID", [])
     except (OSError, UnicodeError, csv.Error, KeyError, TypeError, ValueError, InvalidOperation, OverflowError) as error:

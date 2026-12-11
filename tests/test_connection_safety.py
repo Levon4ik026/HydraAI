@@ -149,7 +149,8 @@ class ExistingRecoveryTests(unittest.TestCase):
             def now(cls, tz=None):
                 return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
 
-        namespace = dict(csv=csv, datetime=FixedClock, timezone=timezone,
+        from hydra_demo.candle_archive import record_revisions
+        namespace = dict(record_revisions=record_revisions, csv=csv, datetime=FixedClock, timezone=timezone,
                          Decimal=Decimal, InvalidOperation=InvalidOperation,
                          ASSET="EURUSD", PERIOD=60, PO_TIME_OFFSET_SECONDS=7200)
         exec(compile(ast.Module(body=[function], type_ignores=[]), str(source), "exec"), namespace)
@@ -168,7 +169,7 @@ class ExistingRecoveryTests(unittest.TestCase):
         return [int(datetime.fromisoformat(row["datetime_utc"]).timestamp()),
                 row["open"], row["close"], row["high"], row["low"]]
 
-    def recover(self, incoming):
+    def recover(self, incoming, *, confirmed_history=None):
         import contextlib
         import io
         from hydra_demo.candle_archive import CandleArchive
@@ -176,7 +177,8 @@ class ExistingRecoveryTests(unittest.TestCase):
             writer = csv.DictWriter(stream, fieldnames=FIELDS)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.merge({"asset": "EURUSD", "period": 60, "candles": incoming},
-                           stream, writer, self.state, self.counters, timestamp_offset=0)
+                           stream, writer, self.state, self.counters, timestamp_offset=0,
+                           confirmed_history=confirmed_history)
 
     def test_existing_gap_is_filled(self):
         records = rows(275)
@@ -240,6 +242,53 @@ class ExistingRecoveryTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), original)
         self.assertEqual(load_and_check(self.path, now=NOW)["status"], "INVALID")
 
+    def test_live_backfill_reconciles_verified_prices_and_retains_audit(self):
+        records = rows()
+        self.write_rows(records)
+        minute = records[-1]["datetime_utc"]
+        server = dict(records[-1], high="1.10030", close="1.10025")
+        self.recover([self.server_row(server)])
+        self.assertEqual(load_and_check(self.path, now=NOW)["status"], "INVALID")
+
+        confirmed = {}
+        self.recover([self.server_row(server)], confirmed_history=confirmed)
+        restored = load_and_check(self.path, now=NOW)
+        self.assertTrue(completed_window_ready(restored, NOW))
+        with self.path.with_name("candle_revision_log.csv").open(newline="", encoding="utf-8") as log:
+            audit = list(csv.DictReader(log))
+        close = next(row for row in audit if row["field"] == "close")
+        self.assertEqual((close["datetime_utc"], close["old_value"], close["server_value"],
+                          close["confirmed_value"]), (minute, "1.10010", "1.10025", "1.10025"))
+
+        contradicted = dict(server, close="1.10020")
+        with self.assertRaisesRegex(ValueError, "pages disagree"):
+            self.recover([self.server_row(contradicted)], confirmed_history=confirmed)
+        self.assertTrue(completed_window_ready(load_and_check(self.path, now=NOW), NOW))
+
+        with self.assertRaisesRegex(ValueError, "page contains conflicting"):
+            self.recover([self.server_row(server), self.server_row(contradicted)], confirmed_history={})
+
+    def test_failed_live_replace_leaves_revision_unresolved(self):
+        from unittest.mock import patch
+        records = rows()
+        self.write_rows(records)
+        revised = dict(records[-1], close="1.10015")
+        from hydra_demo.candle_archive import CandleArchive
+        with patch.object(CandleArchive, "replace_rows", side_effect=PermissionError("busy")):
+            with self.assertRaises(PermissionError):
+                self.recover([self.server_row(revised)], confirmed_history={})
+        self.assertEqual(load_and_check(self.path, now=NOW)["status"], "INVALID")
+
+    def test_old_conflict_stays_in_audit_but_outside_live_context(self):
+        records = rows(310)
+        self.write_rows(records)
+        outside = dict(records[0], close="1.10015")
+        self.recover([self.server_row(outside)])
+        self.assertEqual(load_and_check(self.path, now=NOW)["status"], "INVALID")
+        live = load_and_check(self.path, now=NOW, revision_window=299)
+        self.assertTrue(completed_window_ready(live, NOW))
+        self.assertEqual(live["report"]["older_revision_conflict_minutes"], 1)
+
     def test_existing_unaligned_timestamp_is_not_rounded(self):
         records = rows(3)
         records[0]["datetime_utc"] = (BOUNDARY-timedelta(seconds=179)).isoformat()
@@ -270,7 +319,8 @@ class ExistingRecoveryTests(unittest.TestCase):
         running = object()
         namespace = dict(
             DATA=self.path,
-            load_and_check=lambda path: load_and_check(path, now=NOW),
+            load_and_check=lambda path, **kwargs: load_and_check(path, now=NOW, **kwargs),
+            LIVE_CONTEXT_MINUTES=299,
             completed_window_ready=completed_window_ready,
             datetime=FixedClock, timezone=timezone,
             candidates=candidates,

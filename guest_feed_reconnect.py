@@ -15,10 +15,10 @@ from hydra_demo.v7_dependencies import load as load_v7_dependencies
 load_v7_dependencies()
 
 import websockets
-from hydra_demo.candle_archive import CandleArchive, repair_timestamp_bom
+from hydra_demo.candle_archive import CandleArchive, record_revisions, repair_timestamp_bom
 from hydra_demo.feed_status import publish_feed_status
 from hydra_demo.process_lock import process_lock
-from hydra_data_quality import completed_window_ready, load_and_check
+from hydra_data_quality import completed_window_ready, load_and_check, LIVE_CONTEXT_MINUTES
 
 
 URL = "wss://try-demo-eu.po.market/socket.io/?EIO=4&transport=websocket"
@@ -235,7 +235,8 @@ def emit_live_tick(tick_time, price, candle):
     print("HYDRA_TICK|" + json.dumps(message, separators=(",", ":")), flush=True)
 
 
-def merge_history_candles(payload, file, writer, state, counters, timestamp_offset=PO_TIME_OFFSET_SECONDS):
+def merge_history_candles(payload, file, writer, state, counters, timestamp_offset=PO_TIME_OFFSET_SECONDS,
+                          *, confirmed_history=None):
     if payload.get("asset") != ASSET or payload.get("period") != PERIOD:
         print("HISTORY REJECTED: asset or period mismatch.")
         return
@@ -338,7 +339,9 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
     server_replaced = 0
     server_duplicates = 0
     rejected = 0
-    server_minutes = set()
+    server_bars = {}
+    conflicting_page = False
+    price_fields = ("open", "high", "low", "close")
 
     for candle in candles:
         try:
@@ -369,39 +372,13 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
                 candle[2],
             )
 
-            if minute in server_minutes:
+            if minute in server_bars:
                 server_duplicates += 1
-
-            server_minutes.add(minute)
-
-            if minute in merged:
-                server_replaced += 1
-                old_values = merged[minute]
-                price_fields = ("open", "high", "low", "close")
-                changed_fields = [
-                    field for field in price_fields
-                    if Decimal(str(old_values[field])) != Decimal(str(values[field]))
-                ]
-                if changed_fields:
-                    from pathlib import Path
-                    log_path = Path(file.name).with_name("candle_revision_log.csv")
-                    with open(log_path, "a", newline="", encoding="utf-8") as log_file:
-                        revision_writer = csv.DictWriter(log_file, fieldnames=[
-                            "datetime_utc", "field", "old_value", "server_value"
-                        ])
-                        if log_file.tell() == 0:
-                            revision_writer.writeheader()
-                        for field in changed_fields:
-                            revision_writer.writerow({
-                                "datetime_utc": minute.isoformat(),
-                                "field": field,
-                                "old_value": old_values[field],
-                                "server_value": values[field]
-                            })
-            else:
-                server_added += 1
-                values["datetime_utc"] = minute.isoformat()
-                merged[minute] = values
+                if any(Decimal(server_bars[minute][field]) != Decimal(values[field])
+                       for field in price_fields):
+                    conflicting_page = True
+                    raise ValueError("Conflicting closed server candles in one page")
+            server_bars[minute] = values
 
         except (
             ValueError, TypeError, IndexError,
@@ -409,10 +386,44 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
         ):
             rejected += 1
 
+    if conflicting_page and confirmed_history is not None:
+        raise ValueError("History page contains conflicting closed candles")
     if rejected:
         print("HISTORY REJECTED: invalid incoming candles; archive unchanged.",
               f"rejected={rejected}", flush=True)
         return
+
+    if confirmed_history is not None:
+        for minute, bar in server_bars.items():
+            previous = confirmed_history.get(minute)
+            if previous is not None and any(
+                Decimal(previous[field]) != Decimal(bar[field]) for field in price_fields
+            ):
+                raise ValueError(f"History pages disagree on closed candle {minute.isoformat()}")
+
+    revisions = []
+    for minute, values in server_bars.items():
+        previous = merged.get(minute)
+        if previous is None:
+            server_added += 1
+            merged[minute] = values
+            continue
+        changed_fields = [
+            field for field in price_fields
+            if Decimal(previous[field]) != Decimal(values[field])
+        ]
+        for field in changed_fields:
+            revisions.append({
+                "datetime_utc": minute.isoformat(), "field": field,
+                "old_value": previous[field], "server_value": values[field],
+            })
+        if changed_fields and confirmed_history is not None:
+            merged[minute] = values
+            server_replaced += 1
+
+    # Commit the expected server values first. If the CSV write fails,
+    # its old prices still disagree with the journal and block readiness.
+    record_revisions(file.name, revisions, server_bars if confirmed_history is not None else None)
 
     # 3. ????????? ???????????? ????.
     # ?? ?????? ?? ????????? ?????? ????? ??????? ???????? ?????.
@@ -484,10 +495,10 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
         ordered.append(values)
 
     # 5. ?????????? ??????????? ???????.
-    # Avoid rewriting a valid archive if this batch contributes no new
-    # minutes. Conflicts are retained in the revision log for review.
-    if server_added or csv_duplicates or csv_out_of_order:
+    if server_added or server_replaced or csv_duplicates or csv_out_of_order:
         file.replace_rows(ordered)
+    if confirmed_history is not None:
+        confirmed_history.update(server_bars)
 
     state["last_saved_minute"] = (
         ordered_minutes[-1] if ordered_minutes else None
@@ -518,7 +529,7 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
     print(
         "HISTORY SERVER:",
         f"received={len(candles)}",
-        f"valid_unique={len(server_minutes)}",
+        f"valid_unique={len(server_bars)}",
         f"added={server_added}",
         f"replaced={server_replaced}",
         f"duplicates={server_duplicates}",
@@ -558,7 +569,7 @@ def merge_history_candles(payload, file, writer, state, counters, timestamp_offs
         f"server_replaced={server_replaced}",
         f"rejected={rejected}",
     )
-    return server_minutes
+    return set(server_bars)
 
 
 async def run_session(token, writer, file, state,
@@ -575,12 +586,14 @@ async def run_session(token, writer, file, state,
 
         session_started = time.monotonic()
         session_minutes = set()
+        confirmed_history = {}
         ready = False
 
         def accept_history(payload, timestamp_offset=PO_TIME_OFFSET_SECONDS):
             nonlocal ready
             minutes = merge_history_candles(
                 payload, file, writer, state, counters, timestamp_offset,
+                confirmed_history=confirmed_history,
             )
             if ready or not minutes:
                 return
@@ -590,7 +603,7 @@ async def run_session(token, writer, file, state,
             session_minutes.update(minutes & window)
             session_minutes.intersection_update(window)
             if window <= session_minutes and completed_window_ready(
-                load_and_check(file.name, now=now), now
+                load_and_check(file.name, now=now, revision_window=LIVE_CONTEXT_MINUTES), now
             ):
                 ready = True
                 state["ready_since"] = time.monotonic()
@@ -608,6 +621,12 @@ async def run_session(token, writer, file, state,
                 return
 
             history_page_pending = False
+            boundary = datetime.now(timezone.utc).replace(second=0, microsecond=0)
+            if ready and all(
+                boundary - timedelta(minutes=i) in confirmed_history
+                for i in range(1, LIVE_CONTEXT_MINUTES + 1)
+            ):
+                return
 
             valid_times = []
             if isinstance(history_data, list):

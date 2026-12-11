@@ -11,7 +11,7 @@ from .market_calendar import is_weekend_closed
 
 # Four closed H1 bars and up to 59 partial M1 bars. The feed gates separately
 # on 275 current-session candles and can page further back for H1 context.
-CONTEXT_MINUTES = 299
+from hydra_data_quality import LIVE_CONTEXT_MINUTES as CONTEXT_MINUTES
 REGISTRY_PATH = Path(__file__).with_name("v7_candidates.json")
 
 
