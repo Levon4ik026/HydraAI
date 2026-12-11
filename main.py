@@ -972,9 +972,14 @@ class HydraWindow(QMainWindow):
                                 "---", "Invalid balance"
                             )
 
+                    elif payload.get("status") == "RECONNECTING":
+                        self.demo_balance_card.set(
+                            "---", payload.get("reason") or "Подключение DEMO-исполнителя"
+                        )
+
                     elif payload.get("status") == "BALANCE_UNAVAILABLE":
                         self.demo_balance_card.set(
-                            "---", "Balance unavailable"
+                            "---", payload.get("reason") or "Баланс DEMO пока не подтверждён"
                         )
 
                     self.update_demo_trade_panel(payload)

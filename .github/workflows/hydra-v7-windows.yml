@@ -33,7 +33,26 @@ jobs:
       - if: runner.os == 'Windows'
         run: python installer/build_windows.py --wheels wheels --output dist/HydraAI_V7_Setup.cmd
       - if: runner.os == 'Windows'
-        run: python installer/check_windows.py dist/HydraAI_V7_Setup.cmd
+        name: Test DEMO balance through the vendored SDK on loopback
+        run: python installer/check_execution_connection.py
+      - if: runner.os == 'Windows'
+        name: Verify the Windows install and run ten uninterrupted minutes after reconnect
+        run: |
+          $soak = Start-Process -FilePath python -ArgumentList @(
+            'installer/history_soak.py', '--setup-cmd', 'dist/HydraAI_V7_Setup.cmd',
+            '--log', 'dist/feed-soak.log', '--before', '2'
+          ) -PassThru -NoNewWindow
+          try {
+            python installer/check_windows.py dist/HydraAI_V7_Setup.cmd
+            if ($LASTEXITCODE -ne 0) { throw 'Windows installation check failed' }
+            $soak.WaitForExit()
+            if ($soak.ExitCode -ne 0) { throw 'Ten-minute Windows soak failed' }
+          } finally {
+            if (!$soak.HasExited) { Stop-Process -Id $soak.Id }
+            if (Test-Path dist/feed-soak.log) {
+              Get-Content dist/feed-soak.log | Select-String 'HYDRA_STATUS'
+            }
+          }
       - if: runner.os == 'Windows'
         uses: actions/upload-artifact@v4
         with:

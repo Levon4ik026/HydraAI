@@ -42,6 +42,8 @@ MAX_FUTURE_SECONDS = 60
 MAX_RECONNECT_DELAY = 30
 STABLE_SESSION_SECONDS = 60
 HISTORY_RETRY_SECONDS = 3
+HISTORY_RESPONSE_TIMEOUT = 6
+OPEN_TIMEOUTS = (6, 10, 20)
 
 
 
@@ -579,22 +581,24 @@ async def run_session(token, writer, file, state,
     async with websockets.connect(
         URL,
         origin="https://pocketoption.com",
-        open_timeout=20,
+        open_timeout=OPEN_TIMEOUTS[state.get("open_timeout_step", 0)],
         close_timeout=5,
         ping_interval=None,
         max_size=10_000_000,
     ) as ws:
 
+        state["open_timeout_step"] = 0
         session_started = time.monotonic()
         confirmed_history = {}
         ready = False
         history_pages_requested = 0
         history_page_pending = False
+        history_deadline = None
         history_retry_at = None
         max_history_pages = 100
 
         async def request_history(at, span):
-            nonlocal history_pages_requested, history_page_pending, history_retry_at
+            nonlocal history_pages_requested, history_page_pending, history_deadline, history_retry_at
             history_retry_at = None
             if history_pages_requested >= max_history_pages:
                 print("HISTORY: maximum page limit reached.")
@@ -606,10 +610,11 @@ async def run_session(token, writer, file, state,
             await ws.send("42" + json.dumps(["loadHistoryPeriod", request], separators=(",", ":")))
             history_pages_requested += 1
             history_page_pending = True
+            history_deadline = time.monotonic() + HISTORY_RESPONSE_TIMEOUT
             print(f"HISTORY PAGE REQUESTED: {history_pages_requested}, offset={span}s, EURUSD M1.")
 
         async def accept_period_history(response):
-            nonlocal ready, history_page_pending, history_retry_at
+            nonlocal ready, history_page_pending, history_deadline, history_retry_at
             if not history_page_pending:
                 print("HISTORY: response without pending request; skipped.")
                 return
@@ -618,6 +623,7 @@ async def run_session(token, writer, file, state,
                 return
 
             history_page_pending = False
+            history_deadline = None
             rows = response.get("data")
             keys = ("time", "open", "close", "high", "low")
             candles = [
@@ -654,7 +660,9 @@ async def run_session(token, writer, file, state,
             earliest = min(minutes) if minutes else None
             if earliest is not None and missing and missing[-1] < earliest:
                 await request_history(int(earliest.timestamp()) - PERIOD, 51 * 60)
-            elif not ready and history_pages_requested < max_history_pages:
+            elif not ready:
+                if history_pages_requested >= max_history_pages:
+                    raise TimeoutError("M1 recovery page limit reached before readiness")
                 # The newest minute may have closed while older pages were in
                 # flight. Ask for the latest window again after a short pause.
                 history_retry_at = time.monotonic() + HISTORY_RETRY_SECONDS
@@ -787,19 +795,28 @@ async def run_session(token, writer, file, state,
         last_status = time.monotonic()
 
         while True:
-            if history_retry_at is not None and time.monotonic() >= history_retry_at:
+            now_monotonic = time.monotonic()
+            if history_deadline is not None and now_monotonic >= history_deadline:
+                if not ready:
+                    raise TimeoutError(f"Requested M1 history page missing after {HISTORY_RESPONSE_TIMEOUT}s")
+                # The active window is ready; this optional extension can expire.
+                history_deadline = None
+                history_page_pending = False
+            if history_retry_at is not None and now_monotonic >= history_retry_at:
                 await request_history(time.time(), 150 * PERIOD)
             remaining = heartbeat_remaining(heartbeat)
             receive_timeout = min(20.0, remaining)
-            if history_retry_at is not None:
-                receive_timeout = min(receive_timeout, max(0.001, history_retry_at - time.monotonic()))
+            for deadline in (history_retry_at, history_deadline):
+                if deadline is not None:
+                    receive_timeout = min(receive_timeout, max(0.001, deadline - time.monotonic()))
 
             try:
                 msg = await asyncio.wait_for(ws.recv(), timeout=receive_timeout)
                 last_message_time = time.monotonic()
 
             except asyncio.TimeoutError:
-                if history_retry_at is not None and time.monotonic() >= history_retry_at:
+                if any(deadline is not None and time.monotonic() >= deadline
+                       for deadline in (history_retry_at, history_deadline)):
                     continue
                 silence = time.monotonic() - last_message_time
                 print(
@@ -1107,6 +1124,10 @@ async def main():
                 # The interrupted minute must be recovered from historical OHLC,
                 # not continued using ticks from a different connection.
                 state["current_candle"] = None
+                if isinstance(error, TimeoutError) and "opening handshake" in str(error):
+                    state["open_timeout_step"] = min(
+                        state.get("open_timeout_step", 0) + 1, len(OPEN_TIMEOUTS) - 1
+                    )
                 attempt += 1
                 ready_since = state["ready_since"]
                 if ready_since is not None and time.monotonic() - ready_since >= STABLE_SESSION_SECONDS:

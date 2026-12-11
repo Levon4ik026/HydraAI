@@ -23,6 +23,7 @@ BASE = Path(sys.executable).resolve().parents[1] if getattr(sys, "frozen", False
 STATE_PATH = BASE / "observer_data" / "demo_execution_state.json"
 STAKE = 1
 RISK_CONFIG = RiskConfig()
+EXECUTION_OPEN_TIMEOUTS = (6, 10, 20)
 
 
 def load_risk_config():
@@ -309,20 +310,24 @@ async def publish_demo_balance(adapter):
 
 async def maintain_connection(adapter, ordering):
     delay = 1
+    attempt = 0
     while True:
         if not adapter.connected and not ordering.locked():
             async with ordering:
-                emit("RECONNECTING")
+                opening_timeout = EXECUTION_OPEN_TIMEOUTS[min(attempt, len(EXECUTION_OPEN_TIMEOUTS) - 1)]
+                emit("RECONNECTING", attempt=attempt + 1, opening_timeout=opening_timeout)
                 try:
                     await adapter.disconnect()
-                    await adapter.connect()
+                    await adapter.connect(opening_timeout=opening_timeout)
                     await publish_demo_balance(adapter)
                     emit("READY", mode="DEMO", symbol="EURUSD", stake=STAKE)
                     delay = 1
+                    attempt = 0
                 except Exception as exc:
-                    emit("RECONNECTING", reason=str(exc))
+                    emit("RECONNECTING", reason=f"{type(exc).__name__}: {exc}")
                     await asyncio.sleep(delay)
                     delay = min(delay * 2, 30)
+                    attempt += 1
                     continue
         if adapter.connected:
             try:

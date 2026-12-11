@@ -43,7 +43,7 @@ class PocketOptionDemoAdapter:
     def connected(self):
         return self._connected and self.client is not None and self.client.is_authorized
 
-    async def connect(self):
+    async def connect(self, *, opening_timeout=20):
         if os.name != "nt":
             raise DemoAdapterError("DEMO adapter is supported only on Windows")
 
@@ -76,6 +76,7 @@ class PocketOptionDemoAdapter:
         if uid <= 0:
             raise DemoAdapterError("stored DEMO UID must be positive")
 
+        self._clear_balance()
         authorization = AuthorizationData(
             session=session,
             is_demo=1,
@@ -89,6 +90,7 @@ class PocketOptionDemoAdapter:
             reconnection=False,
             logger=False,
             handle_sigint=False,
+            request_timeout=opening_timeout,
         )
 
         async def on_connect():
@@ -96,6 +98,7 @@ class PocketOptionDemoAdapter:
 
         async def on_disconnect(_reason=None):
             self._connected = False
+            self._clear_balance()
 
         async def on_balance_update(event):
             if getattr(event, "is_demo", None) not in (1, True):
@@ -137,16 +140,19 @@ class PocketOptionDemoAdapter:
             self._opened_snapshot_seen = True
         client.on.deals_update_opened(on_opened_snapshot)
         try:
-            await client.connect(url=Regions.DEMO, wait=True, wait_timeout=10, retry=False)
+            async with asyncio.timeout(opening_timeout):
+                await client.connect(url=Regions.DEMO, wait=True, wait_timeout=min(10, opening_timeout), retry=False)
             await client.wait_for_authorization(timeout=30)
             if not client.is_authorized:
                 raise DemoAdapterError("DEMO authorization was not confirmed")
             await client.emit.subscribe_to_asset(Asset.EURUSD)
-        except Exception:
+        except (Exception, asyncio.CancelledError):
             try:
-                await client.disconnect()
-            finally:
-                raise
+                await asyncio.wait_for(client.disconnect(), timeout=3)
+            except Exception:
+                pass
+            self._clear_balance()
+            raise
 
         self.client = client
         self.storage = storage
@@ -154,14 +160,24 @@ class PocketOptionDemoAdapter:
         self._connected = True
         return True
 
+    def _clear_balance(self):
+        self._demo_balance = None
+        self._balance_at = None
+        self._balance_event.clear()
+
     async def get_demo_balance(self, timeout=10):
         if not self._connected or self.client is None:
             raise DemoAdapterError("DEMO adapter is not connected")
         if not self.client.is_authorized:
             raise DemoAdapterError("DEMO authorization not confirmed")
 
-        self._balance_event.clear()
+        now = datetime.now(timezone.utc)
+        if self._demo_balance is not None and self._balance_at is not None:
+            age = (now - self._balance_at).total_seconds()
+            if 0 <= age < 5:
+                return self._demo_balance
 
+        self._balance_event.clear()
         await self.client.emit.update_balance()
 
         try:
@@ -433,7 +449,7 @@ class PocketOptionDemoAdapter:
         if self.client is not None:
             await self.client.disconnect()
         self._connected = False
-        self._balance_event.clear()
+        self._clear_balance()
         self.client = None
         self.storage = None
         self.assets = None
