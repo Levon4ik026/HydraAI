@@ -29,7 +29,7 @@ jobs:
       - if: runner.os == 'Windows'
         run: python -m pip install keyring==25.7.0 ./vendor/pocket_option-0.4.0-py3-none-any.whl
       - if: runner.os == 'Windows'
-        run: python -m pip download --only-binary=:all: --dest wheels -r installer/windows-deps.txt
+        run: 'python -m pip download --only-binary=:all: --dest wheels -r installer/windows-deps.txt'
       - if: runner.os == 'Windows'
         run: python installer/build_windows.py --wheels wheels --output dist/HydraAI_V7_Setup.cmd
       - if: runner.os == 'Windows'
