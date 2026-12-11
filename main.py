@@ -95,6 +95,8 @@ class HydraWindow(QMainWindow):
         self.ai=QProcess(self); self.ai.setWorkingDirectory(str(BASE)); self.ai.readyReadStandardOutput.connect(self.read_ai); self.ai.readyReadStandardError.connect(self.read_ai_err); self.ai.finished.connect(self.ai_finished)
         self.mode='LIGHT'; self.last_quality=None
         self.last_adaptive_result = None
+        self.displayed_closed_candles = []
+        self.displayed_archive = False
         self.live_price = None
         self.live_candle = None
         self.connection_status = "STOPPED"
@@ -156,7 +158,7 @@ class HydraWindow(QMainWindow):
         self.signal_panel=QFrame(); self.signal_panel.setObjectName('signal'); sl=QVBoxLayout(self.signal_panel); sl.setContentsMargins(22,18,22,18)
         self.signal_title=QLabel('СИГНАЛ V7 · DEMO'); self.signal_title.setObjectName('muted'); self.signal=QLabel('ОЖИДАНИЕ'); self.signal.setObjectName('signalText'); self.signal_note=QLabel('Ожидание закрытых минутных свечей EUR/USD.'); self.signal_note.setObjectName('muted'); self.signal_note.setWordWrap(True); sl.addWidget(self.signal_title); sl.addWidget(self.signal); sl.addWidget(self.signal_note); ll.addWidget(self.signal_panel)
         self.chart=CandleChart(); self.chart.setObjectName('panel'); ll.addWidget(self.chart,1)
-        lower=QHBoxLayout(); self.trend=MetricCard('НАБЛЮДАЕМОЕ ДВИЖЕНИЕ','—','По последним проверенным свечам'); self.last_candle=MetricCard('ПОСЛЕДНЯЯ СВЕЧА UTC','—','Время последней записи'); self.ai_status=MetricCard('ЛОКАЛЬНЫЙ ИИ','НЕ ПРОВЕРЕН','Ollama / Qwen 2.5 7B'); self.adaptive_status=MetricCard('АДАПТИВНЫЙ ОТБОР','WAIT','Пять кандидатов • только наблюдение'); lower.addWidget(self.trend); lower.addWidget(self.last_candle); lower.addWidget(self.ai_status); ll.addLayout(lower)
+        lower=QHBoxLayout(); self.trend=MetricCard('НАБЛЮДАЕМОЕ ДВИЖЕНИЕ','—','По последним проверенным свечам'); self.last_candle=MetricCard('ПОСЛЕДНЯЯ СВЕЧА UTC','—','Время последней записи'); self.ai_status=MetricCard('ЛОКАЛЬНЫЙ ИИ','НЕ ПРОВЕРЕН','Ollama / Qwen 2.5 7B'); self.adaptive_status=MetricCard('АДАПТИВНЫЙ ОТБОР','WAIT','V7 • 824 кандидата'); lower.addWidget(self.trend); lower.addWidget(self.last_candle); lower.addWidget(self.ai_status); ll.addLayout(lower)
         self.stack.addWidget(self.light_page)
         self.pro_page=QWidget(); pl=QVBoxLayout(self.pro_page); pl.setContentsMargins(0,0,0,0)
         self.tabs=QTabWidget(); pl.addWidget(self.tabs)
@@ -399,6 +401,8 @@ class HydraWindow(QMainWindow):
         recent = candles[-200:]
         last = recent[-1]
 
+        self.displayed_closed_candles = recent
+        self.displayed_archive = True
         self.chart.set_candles(recent)
         self.pro_chart.set_candles(recent)
         self.price.set(f"{last['close']:.5f}", "Historical close")
@@ -456,62 +460,70 @@ class HydraWindow(QMainWindow):
                 return
             q = load_and_check(DATA)
             self.last_quality = q
-            if (self.connection_status != "CONNECTED"
-                    or not completed_window_ready(q, datetime.now(timezone.utc))):
-                self.last_adaptive_result = None
-                self.adaptive_status.set("WAIT", "Ожидание 275 закрытых свечей M1")
-                self.signal.setText("WAIT")
-            elif self.last_adaptive_result is None:
-                self.adaptive_status.set("READY", f"V7 · {len(candidates())} кандидата")
-            candles=q['candles']; rep=q['report']; self.candles_count.set(rep['rows_total'], 'Строк в исходном CSV')
-            self.quality.set(q['status'],f"Ошибок: {rep['rows_invalid']} • Разрывов: {len(rep['gaps'])}")
-            if candles:
-                last = candles[-1]
-
-                if (self.connection_status == "CONNECTED"
-                        and self.live_price is not None):
-                    self.price.set(
-                        f"{self.live_price:.5f}",
-                        "Текущая цена • Pocket Option DEMO"
-                    )
+            report = q["report"]
+            self.candles_count.set(report["rows_total"], "Строк в CSV демопотока")
+            error = next(iter(report["errors"]), "")
+            count = report.get("revision_conflict_minutes", 0)
+            if count:
+                error = f"Расхождения OHLC • {count} мин"
+            self.quality.set(q["status"], error or f"Разрывов: {len(report['gaps'])}")
+            ready = (
+                self.connection_status == "CONNECTED"
+                and completed_window_ready(q, datetime.now(timezone.utc))
+            )
+            if ready:
+                candles = q["candles"]
+                recent = candles[-200:]
+                self.displayed_closed_candles = recent
+                self.displayed_archive = False
+                self.chart.set_candles(recent, self.live_candle)
+                self.pro_chart.set_candles(recent, self.live_candle)
+                last = recent[-1]
+                if self.live_price is not None:
+                    self.price.set(f"{self.live_price:.5f}", "Текущая цена • Pocket Option DEMO")
                 else:
-                    self.price.set(
-                        f"{last['close']:.5f}",
-                        "Последняя цена закрытия"
-                    )
-
-                self.last_candle.set(
-                    last['time'].strftime('%d.%m.%Y %H:%M UTC')
-                )
-
-                live = (
-                    self.live_candle
-                    if self.connection_status == "CONNECTED"
-                    else None
-                )
-                self.chart.set_candles(candles, live)
-                self.pro_chart.set_candles(candles, live)
-                age=rep.get('latest_age_seconds'); self.age.set(f'{age/60:.1f} мин' if age is not None else '—')
-                self.gaps.set(len(rep['gaps']), 'Разрывы по всей истории')
-                if len(candles)>=200:
-                    recent=candles[-200:]; continuous=all((b['time']-a['time']).total_seconds()==60 for a,b in zip(recent[:-1],recent[1:]))
-                    if q['status']=='FRESH' and continuous:
-                        start=recent[0]['close']; end=recent[-1]['close']; pct=(end/start-1)*100 if start else 0
-                        direction='Рост' if pct>0 else 'Снижение' if pct<0 else 'Без изменения'
-                        self.trend.set(f'{direction}  {pct:+.4f}%', 'Изменение внутри рабочего окна 200 свечей')
-                        self.m5.set(self.change(candles,5)); self.m15.set(self.change(candles,15)); self.m30.set(self.change(candles,30))
-                        avg=sum(float(c['high']-c['low'])/0.0001 for c in recent)/len(recent); self.vol.set(f'{avg:.2f} пипса')
-                    else:
-                        self.trend.set('НЕ ДОСТУПНО','Окно данных не прошло проверку'); self.adaptive_status.set('WAIT','Ожидание непрерывного окна M1'); self.signal.setText('ОЖИДАНИЕ'); self.signal_note.setText('Текущий анализ заблокирован: данные устарели либо в последних 200 свечах есть разрывы.')
-                        self.m5.set('Заблокировано'); self.m15.set('Заблокировано'); self.m30.set('Заблокировано'); self.vol.set('Заблокировано')
-                else:
-                    self.trend.set('НЕДОСТАТОЧНО ДАННЫХ',f'{len(candles)} из 200 свечей'); self.adaptive_status.set('WAIT','Нужно минимум 200 проверенных свечей'); self.signal.setText('ОЖИДАНИЕ')
+                    self.price.set(f"{last['close']:.5f}", "Последняя цена закрытия")
+                self.last_candle.set(last["time"].strftime("%d.%m.%Y %H:%M UTC"), "Демопоток")
+                if self.last_adaptive_result is None:
+                    self.adaptive_status.set("READY", f"V7 · {len(candidates())} кандидата")
+                    self.signal_note.setText("Демопоток готов. Ожидание сигнала V7.")
+                start = recent[0]["close"]
+                pct = (last["close"] / start - 1) * 100
+                direction = "Рост" if pct > 0 else "Снижение" if pct < 0 else "Без изменения"
+                self.trend.set(f"{direction}  {pct:+.4f}%", "Изменение внутри рабочего окна 200 свечей")
+                self.m5.set(self.change(candles, 5))
+                self.m15.set(self.change(candles, 15))
+                self.m30.set(self.change(candles, 30))
+                avg = sum(float(bar["high"] - bar["low"]) / 0.0001 for bar in recent) / len(recent)
+                self.vol.set(f"{avg:.2f} пипса")
+                age = report["latest_age_seconds"]
+                self.age.set(f"{age / 60:.1f} мин")
+                self.market_badge.setText("● ДАННЫЕ СВЕЖИЕ")
+                self.market_badge.setStyleSheet(f"color:{GREEN}")
             else:
-                self.adaptive_status.set('WAIT','Нет корректных свечей'); self.price.set('—','Нет корректных свечей'); self.chart.set_candles([]); self.pro_chart.set_candles([]); self.trend.set('—','Нет данных'); self.last_candle.set('—'); self.gaps.set(len(rep['gaps']))
-            if self.connection_status != "CONNECTED": self.market_badge.setText("● ВОССТАНОВЛЕНИЕ"); self.market_badge.setStyleSheet(f"color:{AMBER}")
-            elif q['status']=='FRESH': self.market_badge.setText('● ДАННЫЕ СВЕЖИЕ'); self.market_badge.setStyleSheet(f'color:{GREEN}')
-            elif q['status']=='STALE': self.market_badge.setText('● ДАННЫЕ УСТАРЕЛИ'); self.market_badge.setStyleSheet(f'color:{AMBER}')
-            else: self.market_badge.setText('● ОШИБКА ДАННЫХ'); self.market_badge.setStyleSheet(f'color:{RED}')
+                self.last_adaptive_result = None
+                note = error or "Ожидание 275 закрытых свечей M1"
+                snapshot = self.displayed_closed_candles
+                if snapshot:
+                    source = "Исторический архив" if self.displayed_archive else "Последние проверенные свечи"
+                    self.chart.set_candles(snapshot)
+                    self.pro_chart.set_candles(snapshot)
+                    last = snapshot[-1]
+                    self.price.set(f"{last['close']:.5f}", source)
+                    self.last_candle.set(last["time"].strftime("%d.%m.%Y %H:%M UTC"), source)
+                    note += f" · На графике: {source.lower()}"
+                else:
+                    self.price.set("—", "Ожидание проверенных свечей")
+                self.adaptive_status.set("WAIT", note)
+                self.signal.setText("WAIT")
+                self.signal_note.setText(note)
+                self.trend.set("—", "Демопоток восстанавливается")
+                self.age.set("—")
+                for card in (self.m5, self.m15, self.m30, self.vol):
+                    card.set("—")
+                self.market_badge.setText("● ВОССТАНОВЛЕНИЕ")
+                self.market_badge.setStyleSheet(f"color:{AMBER}")
+            self.gaps.set(len(report["gaps"]), "Разрывы в CSV демопотока")
             if self.observer.state() == QProcess.ProcessState.Running:
                 self.start_btn.setText('Отключить поток')
 
@@ -641,6 +653,7 @@ class HydraWindow(QMainWindow):
             if selected is None:
                 self.adaptive_status.set("READY", reason)
                 self.signal.setText("WAIT")
+                self.signal_note.setText(reason)
                 return
             self.adaptive_status.set(selected.id, reason)
             self.signal.setText(f"{selected.direction} · {selected.expiry} мин")
@@ -1050,10 +1063,12 @@ class HydraWindow(QMainWindow):
             )
 
             self.process_live_candidate_signals(candle, tick_time, price)
-            if self.last_quality is not None:
-                candles = self.last_quality["candles"]
-                self.chart.set_candles(candles, candle)
-                self.pro_chart.set_candles(candles, candle)
+            if completed_window_ready(self.last_quality, now):
+                recent = self.last_quality["candles"][-200:]
+                self.displayed_closed_candles = recent
+                self.displayed_archive = False
+                self.chart.set_candles(recent, candle)
+                self.pro_chart.set_candles(recent, candle)
 
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
             self.log("LIVE processing error: " + str(exc))

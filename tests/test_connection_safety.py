@@ -284,6 +284,8 @@ class ExistingRecoveryTests(unittest.TestCase):
         panel.live_candle = None
         panel.demo_autotrade_enabled = False
         panel.last_adaptive_result = None
+        panel.displayed_closed_candles = []
+        panel.displayed_archive = False
         panel.observer.state.return_value = running
         panel.change.return_value = "0.00000%"
         return panel, namespace["refresh_data"]
@@ -312,6 +314,33 @@ class ExistingRecoveryTests(unittest.TestCase):
         self.assertEqual(panel.adaptive_status.set.call_args.args[0], "READY")
         panel.execution_worker.write.assert_not_called()
 
+    def test_archive_chart_stays_visible_until_live_window_is_ready(self):
+        records = rows()
+        panel, refresh = self.make_analysis_panel()
+        previous = [
+            dict(time=NOW - timedelta(days=1, minutes=i), close=1.09)
+            for i in range(10, 0, -1)
+        ]
+        panel.displayed_closed_candles = previous
+        panel.displayed_archive = True
+        panel.connection_status = "CONNECTING"
+        refresh(panel)
+        panel.chart.set_candles.assert_called_with(previous)
+        panel.pro_chart.set_candles.assert_called_with(previous)
+        self.assertIn("исторический архив", panel.signal_note.setText.call_args.args[0])
+        self.assertEqual(panel.signal.setText.call_args.args[0], "WAIT")
+
+        self.write_rows(records)
+        refresh(panel)
+        panel.chart.set_candles.assert_called_with(previous)
+
+        panel.connection_status = "CONNECTED"
+        refresh(panel)
+        self.assertEqual(panel.adaptive_status.set.call_args.args[0], "READY")
+        self.assertFalse(panel.displayed_archive)
+        self.assertEqual(panel.displayed_closed_candles[-1]["time"], BOUNDARY-timedelta(minutes=1))
+        panel.execution_worker.write.assert_not_called()
+
     def test_conflicting_backfill_keeps_analysis_blocked(self):
         records = rows()
         self.write_rows(records[:-1])
@@ -321,6 +350,7 @@ class ExistingRecoveryTests(unittest.TestCase):
                       self.server_row(records[-1])])
         refresh(panel)
         self.assertEqual(panel.last_quality["status"], "INVALID")
+        self.assertIn("Расхождения OHLC", panel.quality.set.call_args.args[1])
         self.assertIsNone(panel.last_adaptive_result)
         panel.execution_worker.write.assert_not_called()
 
