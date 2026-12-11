@@ -1,11 +1,13 @@
-﻿
+
 import statistics
 import sys
+import os
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
 
-from hydra_data_quality import load_and_check
+from hydra_data_quality import load_and_check as load_live_archive
+from hydra_demo.offline_quality import load_and_check as load_verified_archive
 from hydra_indicators import calculate_indicators
 
 
@@ -13,7 +15,10 @@ if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent.parent
 else:
     BASE_DIR = Path(__file__).resolve().parent
-CSV_FILE = BASE_DIR / "observer_data" / "eurusd_guest_candles.csv"
+live_archive = os.getenv("HYDRA_V7_ANALYSIS_ARCHIVE")
+CSV_FILE = (Path(live_archive) if live_archive
+            else BASE_DIR / "observer_data" / "verified" / "eurusd_verified_candles.csv")
+load_and_check = load_live_archive if live_archive else load_verified_archive
 
 PIP = Decimal("0.0001")
 WINDOW = 200
@@ -74,8 +79,9 @@ def change_over_minutes(candles, minutes):
     ) * 100
 
 
-def main():
-    result = load_and_check(CSV_FILE)
+def main(result=None):
+    if result is None:
+        result = load_and_check(CSV_FILE)
 
     status = result["status"]
     report = result["report"]

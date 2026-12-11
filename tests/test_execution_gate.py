@@ -1,14 +1,14 @@
 import unittest
 from datetime import datetime, timedelta, timezone
-from demo_execution_worker import market_rejection, signal_rejection, CANDIDATE_CONTRACT
+from demo_execution_worker import market_rejection, signal_rejection
+from hydra_demo.v7 import contract
 
 class ExecutionGateTests(unittest.TestCase):
-    def test_candidate_contracts_match_five_strategies(self):
-        self.assertEqual(CANDIDATE_CONTRACT, {
-            "CAND-001": ("PUT", 5), "CAND-008": ("CALL", 30),
-            "CAND-010": ("PUT", 60), "CAND-012": ("PUT", 5),
-            "CAND-014": ("CALL", 30),
-        })
+    def test_candidate_contracts_match_frozen_v7(self):
+        rows = contract()
+        self.assertEqual(len(rows), 824)
+        self.assertTrue(all(1 <= expiry <= 60 for _, expiry in rows.values()))
+        self.assertEqual({side for side, _ in rows.values()}, {"CALL", "PUT"})
 
     def test_closed_market_is_blocked(self):
         self.assertIn("MARKET_CLOSED", market_rejection({"status":"MARKET_CLOSED","symbol":"EURUSD","active":False,"is_otc":False,"payout_ratio":.92,"timeframes_seconds":[300],"metadata_age_seconds":1,"positions_verified":True,"open_positions":0,"quote_price":1.1,"quote_age_seconds":1},5))
@@ -50,8 +50,13 @@ class ExecutionGateTests(unittest.TestCase):
         self.assertIn("quote is stale", market_rejection(snap,5))
 
     def test_stale_live_tick_is_blocked(self):
-        now=datetime.now(timezone.utc)
-        self.assertIn("stale", signal_rejection({"tick_time":(now-timedelta(seconds=10)).isoformat(),"entry_time":now.isoformat()},now))
+        entry = datetime(2026, 11, 30, 12, 0, tzinfo=timezone.utc)
+        now = entry + timedelta(seconds=12)
+        tick = entry + timedelta(seconds=2)
+        command = {"tick_time": tick.isoformat(), "entry_time": entry.isoformat(),
+                   "signal_time": (entry-timedelta(minutes=1)).isoformat(), "expiry_minutes": 5}
+        self.assertIn("stale", signal_rejection(command, now))
+
 
     def test_worker_does_not_require_first_trade_verification(self):
         from pathlib import Path

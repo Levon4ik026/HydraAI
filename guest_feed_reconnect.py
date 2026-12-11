@@ -10,8 +10,14 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
+from hydra_demo.v7_dependencies import load as load_v7_dependencies
+
+load_v7_dependencies()
+
 import websockets
 from hydra_demo.candle_archive import CandleArchive
+from hydra_demo.feed_status import publish_feed_status
+from hydra_demo.process_lock import process_lock
 from hydra_data_quality import completed_window_ready, load_and_check
 
 
@@ -22,7 +28,7 @@ if getattr(sys, "frozen", False):
 else:
     BASE_DIR = Path(__file__).resolve().parent
 
-DATA_DIR = BASE_DIR / "observer_data"
+DATA_DIR = BASE_DIR / "observer_data" / "v7_live"
 CSV_PATH = DATA_DIR / "eurusd_guest_candles.csv"
 LOG_PATH = DATA_DIR / "connection_log.csv"
 
@@ -91,6 +97,7 @@ def emit_status(status, details=""):
         "details": str(details),
         "time": datetime.now(timezone.utc).isoformat(),
     }
+    publish_feed_status(message)
     print(
         "HYDRA_STATUS|" + json.dumps(message, separators=(",", ":")),
         flush=True
@@ -1224,7 +1231,8 @@ async def main():
 
 if __name__ == "__main__":
     try:
-        asyncio.run(main())
+        with process_lock(DATA_DIR / ".collector.lock"):
+            asyncio.run(main())
 
     except KeyboardInterrupt:
         print("\nGuest feed stopped. Open candle was not saved.")

@@ -1,4 +1,4 @@
-import sys, csv, subprocess, urllib.request, json
+import sys, csv, subprocess, urllib.request, json, uuid
 from pathlib import Path
 from datetime import datetime, timezone, timedelta
 from PySide6.QtCore import Qt, QTimer, QProcess, QProcessEnvironment
@@ -8,16 +8,22 @@ from PySide6.QtWidgets import (
     QPushButton, QFrame, QStackedWidget, QTextEdit, QGridLayout, QMessageBox,
     QSizePolicy, QTabWidget, QInputDialog, QLineEdit, QSpinBox
 )
+from hydra_demo.v7_dependencies import load as load_v7_dependencies
+
+load_v7_dependencies()
+
 from hydra_data_quality import load_and_check, completed_window_ready
+from hydra_demo.offline_quality import load_and_check as load_offline_archive
+from hydra_demo.process_lock import process_lock
+from hydra_demo.v7 import evaluate, candidates
 from hydra_strategy_core import analyze_candles
 from hydra_demo.engine import Candle as DemoCandle
-from hydra_demo.runtime import CandidateMonitor
 
 if getattr(sys, "frozen", False):
     BASE = Path(sys.executable).resolve().parents[1]
 else:
     BASE = Path(__file__).resolve().parent
-DATA = BASE / 'observer_data' / 'eurusd_guest_candles.csv'
+DATA = BASE / 'observer_data' / 'v7_live' / 'eurusd_guest_candles.csv'
 AI_LOG = BASE / 'observer_data' / 'ai_analysis_log.txt'
 
 DARK = '#0b1018'
@@ -88,12 +94,11 @@ class HydraWindow(QMainWindow):
         self.observer=QProcess(self); self.observer.setWorkingDirectory(str(BASE)); self.observer.readyReadStandardOutput.connect(self.read_observer); self.observer.readyReadStandardError.connect(self.read_observer_err); self.observer.finished.connect(self.observer_finished)
         self.ai=QProcess(self); self.ai.setWorkingDirectory(str(BASE)); self.ai.readyReadStandardOutput.connect(self.read_ai); self.ai.readyReadStandardError.connect(self.read_ai_err); self.ai.finished.connect(self.ai_finished)
         self.mode='LIGHT'; self.last_quality=None
-        self.candidate_monitor = CandidateMonitor(BASE / 'observer_data', payout=0.92)
-        self._adaptive_session_started = False
         self.last_adaptive_result = None
         self.live_price = None
         self.live_candle = None
         self.connection_status = "STOPPED"
+        self.feed_session = None
         self.observer_stdout_buffer = ''
         self.execution_worker = QProcess(self)
         self.execution_worker.setWorkingDirectory(str(BASE))
@@ -103,7 +108,8 @@ class HydraWindow(QMainWindow):
         self.demo_autotrade_enabled = False
         self.execution_stdout_buffer = ''
         self.last_live_signal_minute = None
-        self.demo_eligible_candidates = None
+        self.execution_ready = False
+        self.execution_pending = False
         self.demo_settings_path = BASE / "observer_data" / "demo_gui_settings.json"
         self.demo_stake = self.load_demo_stake()
         self.build_ui(); self.apply_style()
@@ -140,12 +146,15 @@ class HydraWindow(QMainWindow):
         self.light_btn=QPushButton('LIGHT'); self.pro_btn=QPushButton('PRO'); self.light_btn.clicked.connect(lambda:self.set_mode('LIGHT')); self.pro_btn.clicked.connect(lambda:self.set_mode('PRO')); header.addWidget(self.light_btn); header.addWidget(self.pro_btn)
         outer.addLayout(header)
         bar=QHBoxLayout(); self.price=MetricCard('EUR/USD • ПОСЛЕДНЯЯ ЦЕНА'); self.feed=MetricCard('ПОТОК ДАННЫХ','ОСТАНОВЛЕН','Подключение DEMO'); self.quality=MetricCard('КАЧЕСТВО ДАННЫХ','НЕТ ДАННЫХ','Проверка CSV'); self.candles_count=MetricCard('СВЕЧИ','0','В файле наблюдателя')
-        for w in [self.price,self.feed,self.quality,self.candles_count]: bar.addWidget(w)
+        self.demo_balance_card = MetricCard(
+            'БАЛАНС DEMO', '---', 'Нет подключения'
+        )
+        for w in [self.price,self.feed,self.quality,self.candles_count,self.demo_balance_card]: bar.addWidget(w)
         outer.addLayout(bar)
         self.stack=QStackedWidget(); outer.addWidget(self.stack,1)
         self.light_page=QWidget(); ll=QVBoxLayout(self.light_page); ll.setContentsMargins(0,0,0,0); ll.setSpacing(12)
         self.signal_panel=QFrame(); self.signal_panel.setObjectName('signal'); sl=QVBoxLayout(self.signal_panel); sl.setContentsMargins(22,18,22,18)
-        self.signal_title=QLabel('СПРАВОЧНЫЙ СИГНАЛ ТЕХНИЧЕСКОГО ЯДРА'); self.signal_title.setObjectName('muted'); self.signal=QLabel('ОЖИДАНИЕ'); self.signal.setObjectName('signalText'); self.signal_note=QLabel('Сигнальная стратегия CALL/PUT ещё не реализована и не прошла проверку.'); self.signal_note.setObjectName('muted'); self.signal_note.setWordWrap(True); sl.addWidget(self.signal_title); sl.addWidget(self.signal); sl.addWidget(self.signal_note); ll.addWidget(self.signal_panel)
+        self.signal_title=QLabel('СИГНАЛ V7 · DEMO'); self.signal_title.setObjectName('muted'); self.signal=QLabel('ОЖИДАНИЕ'); self.signal.setObjectName('signalText'); self.signal_note=QLabel('Ожидание закрытых минутных свечей EUR/USD.'); self.signal_note.setObjectName('muted'); self.signal_note.setWordWrap(True); sl.addWidget(self.signal_title); sl.addWidget(self.signal); sl.addWidget(self.signal_note); ll.addWidget(self.signal_panel)
         self.chart=CandleChart(); self.chart.setObjectName('panel'); ll.addWidget(self.chart,1)
         lower=QHBoxLayout(); self.trend=MetricCard('НАБЛЮДАЕМОЕ ДВИЖЕНИЕ','—','По последним проверенным свечам'); self.last_candle=MetricCard('ПОСЛЕДНЯЯ СВЕЧА UTC','—','Время последней записи'); self.ai_status=MetricCard('ЛОКАЛЬНЫЙ ИИ','НЕ ПРОВЕРЕН','Ollama / Qwen 2.5 7B'); self.adaptive_status=MetricCard('АДАПТИВНЫЙ ОТБОР','WAIT','Пять кандидатов • только наблюдение'); lower.addWidget(self.trend); lower.addWidget(self.last_candle); lower.addWidget(self.ai_status); ll.addLayout(lower)
         self.stack.addWidget(self.light_page)
@@ -156,31 +165,304 @@ class HydraWindow(QMainWindow):
         ol.addLayout(grid); ol.addWidget(self.adaptive_status); self.pro_chart=CandleChart(); ol.addWidget(self.pro_chart,1); self.tabs.addTab(overview,'Обзор')
         ai_tab=QWidget(); al=QVBoxLayout(ai_tab); self.ai_output=QTextEdit(); self.ai_output.setReadOnly(True); self.ai_output.setPlaceholderText('Здесь появится результат проверки и локального ИИ-анализа.'); al.addWidget(self.ai_output); self.tabs.addTab(ai_tab,'ИИ-анализ')
         log_tab=QWidget(); logl=QVBoxLayout(log_tab); self.log_output=QTextEdit(); self.log_output.setReadOnly(True); logl.addWidget(self.log_output); self.tabs.addTab(log_tab,'Журнал')
+        self.build_demo_trade_panel()
         self.stack.addWidget(self.pro_page)
         controls=QHBoxLayout(); self.start_btn=QPushButton('▶  ЗАПУСТИТЬ СБОР ДАННЫХ'); self.start_btn.clicked.connect(self.toggle_observer); self.analyze_btn=QPushButton('✦  ЗАПУСТИТЬ ИИ-АНАЛИЗ'); self.analyze_btn.clicked.connect(self.run_ai); self.analyze_btn.setObjectName('primary'); self.open_data_btn=QPushButton('ОТКРЫТЬ ПАПКУ ДАННЫХ'); self.open_data_btn.clicked.connect(lambda:subprocess.Popen(['explorer',str(DATA.parent)])); self.demo_btn = QPushButton('DEMO АВТО: ВЫКЛ'); self.demo_btn.clicked.connect(self.toggle_demo_autotrade)
-        self.stake_label = QLabel("?????? DEMO:")
+        self.stake_label = QLabel("Ставка DEMO:")
         self.stake_spin = QSpinBox()
         self.stake_spin.setRange(1, 10000)
         self.stake_spin.setValue(self.demo_stake)
-        self.stake_spin.setSuffix(" ??.")
+        self.stake_spin.setSuffix(" ед.")
         self.stake_spin.setFixedWidth(115)
-        self.stake_spin.setToolTip("????? ????? ????? DEMO-??????. ????????? ???????????.")
+        self.stake_spin.setToolTip("DEMO stake amount")
         self.stake_spin.valueChanged.connect(self.save_demo_stake)
+        self.risk_btn = QPushButton("НАСТРОЙКИ РИСКА")
+        self.risk_btn.clicked.connect(self.open_risk_settings)
+        controls.addWidget(self.risk_btn)
+        self.resume_risk_btn = QPushButton("СБРОС БЛОКИРОВКИ")
+        self.resume_risk_btn.clicked.connect(self.resume_risk_stop)
+        controls.addWidget(self.resume_risk_btn)
         controls.addWidget(self.start_btn); controls.addWidget(self.analyze_btn); controls.addWidget(self.demo_btn); controls.addWidget(self.stake_label); controls.addWidget(self.stake_spin); controls.addStretch(); controls.addWidget(self.open_data_btn); outer.addLayout(controls)
         footer=QHBoxLayout(); self.footer=QLabel('АНАЛИЗ + DEMO ПО ЯВНОМУ РАЗРЕШЕНИЮ  •  REAL И OTC ЗАПРЕЩЕНЫ'); self.footer.setObjectName('muted'); self.connection=QLabel('Подключение: не запущено'); self.connection.setObjectName('muted'); footer.addWidget(self.footer); footer.addStretch(); footer.addWidget(self.connection); outer.addLayout(footer)
+    def build_demo_trade_panel(self):
+        from PySide6.QtCore import QTimer
+
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        grid = QGridLayout()
+
+        fields = [
+            ("status", "СТАТУС СДЕЛКИ"),
+            ("candidate", "СТРАТЕГИЯ"),
+            ("direction", "НАПРАВЛЕНИЕ"),
+            ("amount", "СУММА СДЕЛКИ"),
+            ("open_price", "ЦЕНА ВХОДА"),
+            ("current_price", "ТЕКУЩАЯ ЦЕНА"),
+            ("remaining", "ДО ЗАКРЫТИЯ"),
+            ("payout", "ВЫПЛАТА"),
+            ("potential", "ВОЗМОЖНАЯ ПРИБЫЛЬ"),
+            ("result", "РЕЗУЛЬТАТ СДЕЛКИ"),
+            ("daily_net", "ДНЕВНОЙ ИТОГ"),
+            ("streak", "ПРОИГРЫШЕЙ ПОДРЯД"),
+        ]
+
+        self.trade_cards = {}
+        self.trade_expiry_timestamp = None
+        self.trade_active = False
+
+        for index, (key, title) in enumerate(fields):
+            card = MetricCard(title, "---")
+            self.trade_cards[key] = card
+            grid.addWidget(card, index // 3, index % 3)
+
+        layout.addLayout(grid)
+        layout.addStretch()
+
+        self.tabs.addTab(page, "СДЕЛКА DEMO")
+
+        self.trade_timer = QTimer(self)
+        self.trade_timer.timeout.connect(
+            self.refresh_demo_trade_panel
+        )
+        self.trade_timer.start(1000)
+
+    def refresh_demo_trade_panel(self):
+        import time
+
+        if not self.trade_active:
+            return
+
+        if (
+            self.connection_status == "CONNECTED"
+            and self.live_price is not None
+        ):
+            self.trade_cards["current_price"].set(
+                f"{self.live_price:.5f}",
+                "Observer quote"
+            )
+        else:
+            self.trade_cards["current_price"].set("---")
+
+        if self.trade_expiry_timestamp is None:
+            return
+
+        remaining = max(
+            0,
+            int(self.trade_expiry_timestamp - time.time())
+        )
+
+        minutes, seconds = divmod(remaining, 60)
+
+        self.trade_cards["remaining"].set(
+            f"{minutes:02d}:{seconds:02d}",
+            "Estimated expiry"
+        )
+
+        if remaining == 0:
+            self.trade_cards["status"].set(
+                "WAIT RESULT",
+                "Awaiting broker confirmation"
+            )
+
+    def update_demo_trade_panel(self, payload):
+        status = payload.get("status")
+        cards = self.trade_cards
+
+        if status == "SUBMITTING":
+            self.trade_active = False
+            self.trade_expiry_timestamp = None
+
+            for key in (
+                "open_price", "current_price", "remaining",
+                "payout", "potential", "result"
+            ):
+                cards[key].set("---")
+
+            cards["status"].set("SUBMITTING")
+            cards["candidate"].set(
+                str(payload.get("candidate_id", "---"))
+            )
+            cards["direction"].set(
+                str(payload.get("direction", "---"))
+            )
+            cards["amount"].set(
+                str(payload.get("stake", "---"))
+            )
+
+        elif status == "OPENED":
+            if payload.get("mode") != "DEMO":
+                return
+
+            self.trade_active = True
+            self.trade_expiry_timestamp = float(
+                payload["estimated_expiry_timestamp"]
+            )
+
+            cards["status"].set(
+                "OPENED", "Confirmed by broker"
+            )
+            cards["candidate"].set(
+                str(payload.get("candidate_id", "---"))
+            )
+            cards["direction"].set(
+                str(payload.get("direction", "---"))
+            )
+            cards["amount"].set(
+                str(payload.get("amount", "---"))
+            )
+            cards["open_price"].set(
+                str(payload.get("open_price", "---"))
+            )
+            cards["payout"].set(
+                str(payload.get("payout_percent", "---")) + "%"
+            )
+            cards["potential"].set(
+                str(payload.get("potential_profit", "---")),
+                "Estimated"
+            )
+
+            self.refresh_demo_trade_panel()
+
+        elif status == "CLOSED":
+            self.trade_active = False
+            self.trade_expiry_timestamp = None
+
+            cards["status"].set(
+                "CLOSED", "Confirmed by broker"
+            )
+            cards["remaining"].set("00:00")
+            cards["current_price"].set(
+                str(payload.get("close_price", "---")),
+                "Broker close price"
+            )
+            cards["result"].set(
+                str(payload.get("profit", "---")),
+                "Reported broker profit"
+            )
+
+        elif status == "RISK_STATUS":
+            cards["daily_net"].set(
+                str(payload.get("daily_net", "---"))
+            )
+            cards["streak"].set(
+                str(payload.get("loss_streak", "---"))
+            )
+
+        elif status == "RISK_STOP":
+            cards["status"].set(
+                "RISK STOP",
+                str(payload.get("reason", "---"))
+            )
+
+        elif status == "HALTED":
+            self.trade_active = False
+            self.trade_expiry_timestamp = None
+            cards["status"].set(
+                "HALTED", "Manual review required"
+            )
+            cards["remaining"].set("---")
+
     def apply_style(self):
         self.setStyleSheet(f'''QMainWindow,QWidget{{background:{DARK};color:{TEXT};font-family:"Segoe UI";font-size:13px}} QFrame#panel,QFrame#signal{{background:{PANEL};border:1px solid {BORDER};border-radius:14px}} QLabel#brand{{font-size:30px;font-weight:800;letter-spacing:5px;color:{CYAN}}} QLabel#muted{{color:{MUTED};font-size:11px}} QLabel#metric{{font-size:24px;font-weight:700;color:{TEXT}}} QLabel#badge{{background:{PANEL2};border:1px solid {BORDER};border-radius:10px;padding:9px 13px;color:{AMBER};font-weight:700}} QLabel#signalText{{font-size:36px;font-weight:800;color:{AMBER};padding:4px 0}} QPushButton{{background:{PANEL2};color:{TEXT};border:1px solid {BORDER};border-radius:9px;padding:10px 15px;font-weight:700}} QPushButton:hover{{border-color:{CYAN};color:{CYAN}}} QPushButton#primary{{background:#16445a;border-color:#28718b;color:#eaffff}} QPushButton:disabled{{color:#5f6d7c;background:#111923}} QTabWidget::pane{{border:1px solid {BORDER};border-radius:10px;background:{PANEL}}} QTabBar::tab{{background:{PANEL2};padding:10px 18px;border-top-left-radius:8px;border-top-right-radius:8px;color:{MUTED}}} QTabBar::tab:selected{{background:{PANEL};color:{CYAN}}} QTextEdit{{background:#0e1621;border:1px solid {BORDER};border-radius:10px;padding:12px;color:{TEXT}}}''')
     def set_mode(self,mode): self.mode=mode; self.stack.setCurrentIndex(0 if mode=='LIGHT' else 1); self.light_btn.setStyleSheet('color:'+CYAN if mode=='LIGHT' else ''); self.pro_btn.setStyleSheet('color:'+CYAN if mode=='PRO' else '')
     def log(self,text):
         stamp=datetime.now().strftime('%H:%M:%S'); line=f'[{stamp}] {text}'
         self.log_output.append(line)
+
+    def refresh_offline_history(self):
+        archive = BASE / "observer_data" / "research" / "eurusd_normalized_minus2h.csv"
+        if not archive.is_file():
+            self.adaptive_status.set('WAIT', 'Подключите демопоток для V7')
+            return
+        key = archive.stat().st_mtime_ns
+
+        if getattr(self, "_offline_history_key", None) == key:
+            return
+
+        q = load_offline_archive(archive)
+        self.last_quality = None
+        candles = q["candles"]
+
+        self.market_badge.setText("OFFLINE - HISTORICAL")
+        self.market_badge.setStyleSheet(f"color:{AMBER}")
+        self.feed.set("OFFLINE", "Research only")
+        self.quality.set(q["status"], "Historical archive")
+        self.candles_count.set(len(candles))
+        self.adaptive_status.set("WAIT", "Live trading blocked")
+        self.signal.setText("WAIT")
+        self.signal_note.setText("Historical analysis only")
+
+        if q["status"] == "INVALID" or len(candles) < 200:
+            self.log("Historical archive validation failed")
+            return
+
+        recent = candles[-200:]
+        last = recent[-1]
+
+        self.chart.set_candles(recent)
+        self.pro_chart.set_candles(recent)
+        self.price.set(f"{last['close']:.5f}", "Historical close")
+        self.last_candle.set(last["time"].strftime("%d.%m.%Y %H:%M UTC"))
+        self.gaps.set(len(q["report"]["gaps"]))
+
+        continuous = all(
+            (b["time"] - a["time"]).total_seconds() == 60
+            for a, b in zip(recent[:-1], recent[1:])
+        )
+
+        if continuous:
+            result = analyze_candles(recent, payout=0.92)
+            self.signal_note.setText(
+                "HISTORICAL: " + str(result.get("signal", "WAIT"))
+                + " | " + str(result.get("reason", ""))
+            )
+            self.m5.set(self.change(recent, 5))
+            self.m15.set(self.change(recent, 15))
+            self.m30.set(self.change(recent, 30))
+            avg = sum(float(c["high"] - c["low"]) / 0.0001 for c in recent) / len(recent)
+            self.vol.set(f"{avg:.2f} пипса")
+            pct = (float(last["close"]) / float(recent[0]["close"]) - 1) * 100
+            self.trend.set(f"{pct:+.4f}%", "Историческое окно 200 свечей")
+            self.refresh_offline_adaptive(candles)
+
+        self._offline_history_key = key
+        self.log("Offline history loaded: " + str(len(candles)))
+
+    def refresh_offline_adaptive(self, candles):
+        from hydra_demo.adaptive import classify_regime
+        from hydra_demo.engine import candidate_signals
+        from collections import Counter
+        self.last_adaptive_result = None
+        try:
+            bars = [DemoCandle(c['time'].astimezone(timezone.utc), float(c['open']), float(c['high']), float(c['low']), float(c['close'])) for c in candles]
+            regime = classify_regime(bars)
+            signals = candidate_signals(bars)
+            counts = Counter(s.candidate_id for s in signals)
+            ids = ('CAND-001', 'CAND-008', 'CAND-010', 'CAND-012', 'CAND-014')
+            summary = ' | '.join(f'{cid}: {counts[cid]}' for cid in ids)
+            self.adaptive_status.set(f'{regime.name} / WAIT', f'Исторический режим; {regime.details}. Торговля заблокирована.\n{summary}')
+            self.log('Исторические сигналы (не сделки): ' + summary)
+            if signals:
+                latest = max(signals, key=lambda x: datetime.fromisoformat(x.entry_time.replace('Z', '+00:00')))
+                self.log(f'Последний исторический сигнал: {latest.candidate_id} {latest.direction} {latest.expiry_minutes} мин; {latest.entry_time}; {latest.reason}')
+        except Exception as exc:
+            self.adaptive_status.set('WAIT', f'Ошибка исторического анализа: {exc}')
+            self.log(f'Ошибка исторического анализа: {exc}')
+
     def refresh_data(self):
         try:
-            q=load_and_check(DATA)
-            self.last_quality=q
-            self.last_adaptive_result = None
-            self.signal.setText('ОЖИДАНИЕ')
-            self.signal.setStyleSheet(f'color:{AMBER}')
+            if self.connection_status == "STOPPED":
+                self.refresh_offline_history()
+                return
+            q = load_and_check(DATA)
+            self.last_quality = q
+            if (self.connection_status != "CONNECTED"
+                    or not completed_window_ready(q, datetime.now(timezone.utc))):
+                self.last_adaptive_result = None
+                self.adaptive_status.set("WAIT", "Ожидание 275 закрытых свечей M1")
+                self.signal.setText("WAIT")
+            elif self.last_adaptive_result is None:
+                self.adaptive_status.set("READY", f"V7 · {len(candidates())} кандидата")
             candles=q['candles']; rep=q['report']; self.candles_count.set(rep['rows_total'], 'Строк в исходном CSV')
             self.quality.set(q['status'],f"Ошибок: {rep['rows_invalid']} • Разрывов: {len(rep['gaps'])}")
             if candles:
@@ -213,93 +495,45 @@ class HydraWindow(QMainWindow):
                 self.gaps.set(len(rep['gaps']), 'Разрывы по всей истории')
                 if len(candles)>=200:
                     recent=candles[-200:]; continuous=all((b['time']-a['time']).total_seconds()==60 for a,b in zip(recent[:-1],recent[1:]))
-                    if self.connection_status == 'CONNECTED' and continuous and completed_window_ready(q, datetime.now(timezone.utc), minimum=200):
+                    if q['status']=='FRESH' and continuous:
                         start=recent[0]['close']; end=recent[-1]['close']; pct=(end/start-1)*100 if start else 0
                         direction='Рост' if pct>0 else 'Снижение' if pct<0 else 'Без изменения'
                         self.trend.set(f'{direction}  {pct:+.4f}%', 'Изменение внутри рабочего окна 200 свечей')
-                        # Adaptive layer observes only validated, completed CSV candles.
-                        try:
-                            demo_candles = [DemoCandle(c['time'].astimezone(timezone.utc), float(c['open']), float(c['high']), float(c['low']), float(c['close'])) for c in candles]
-                            if not completed_window_ready(q, datetime.now(timezone.utc)):
-                                self.last_adaptive_result = None
-                                self.adaptive_status.set('WAIT', f'Для расчёта всех пяти кандидатов нужно минимум 275 завершённых свечей; сейчас {len(demo_candles)}')
-                            else:
-                                adaptive = self.candidate_monitor.process(demo_candles, feed_ok=True, completed_candles=demo_candles, allow_new_signals=False, eligible_candidates=self.demo_eligible_candidates if self.demo_autotrade_enabled else None)
-                                self.last_adaptive_result = adaptive
-                                selected = adaptive.get('selected_candidate')
-                                regime = adaptive.get('regime', 'UNKNOWN')
-                                shown = selected or 'WAIT'
-                                self.adaptive_status.set(f'{regime}  /  {shown}', adaptive.get('selection_reason', 'Нет подтверждённой статистики'))
-                        except Exception as adaptive_error:
-                            self.last_adaptive_result = None
-                            self.adaptive_status.set('WAIT', f'Ошибка адаптивного контура: {adaptive_error}')
-                        try:
-                            result = analyze_candles(candles[-200:], payout=0.92)
-                        except Exception as strategy_error:
-                            result = {"signal": "WAIT", "reason": f"Ошибка ядра стратегии: {strategy_error}"}
-
-                        signal = result.get("signal", "WAIT")
-                        self.signal.setText(signal if signal in ("CALL", "PUT") else "ОЖИДАНИЕ")
-
-                        signal_color = GREEN if signal == "CALL" else RED if signal == "PUT" else AMBER
-                        self.signal.setStyleSheet(f"color:{signal_color}")
-
-                        details = []
-                        if "bullish_score" in result or "bearish_score" in result:
-                            details.append(
-                                f"Баллы CALL/PUT: {result.get('bullish_score', '—')}/{result.get('bearish_score', '—')}"
-                            )
-
-                        for key, label in (
-                            ("rsi14", "RSI"),
-                            ("ema8", "EMA 8"),
-                            ("ema21", "EMA 21"),
-                            ("ema50", "EMA 50"),
-                            ("macd", "MACD"),
-                            ("macd_histogram", "MACD Hist"),
-                            ("adx14", "ADX"),
-                        ):
-                            if key in result:
-                                details.append(f"{label}: {float(result[key]):.5f}")
-
-                        reason = result.get("reason", "Нет пояснения от ядра.")
-                        self.signal_note.setText(reason + ("  |  " + "  |  ".join(details) if details else ""))
                         self.m5.set(self.change(candles,5)); self.m15.set(self.change(candles,15)); self.m30.set(self.change(candles,30))
                         avg=sum(float(c['high']-c['low'])/0.0001 for c in recent)/len(recent); self.vol.set(f'{avg:.2f} пипса')
                     else:
-                        self.trend.set('НЕ ДОСТУПНО','Окно данных не прошло проверку'); self.adaptive_status.set('WAIT','Адаптивный отбор заблокирован: данные не FRESH/непрерывны'); self.signal.setText('ОЖИДАНИЕ'); self.signal_note.setText('Текущий анализ заблокирован: данные устарели либо в последних 200 свечах есть разрывы.')
+                        self.trend.set('НЕ ДОСТУПНО','Окно данных не прошло проверку'); self.adaptive_status.set('WAIT','Ожидание непрерывного окна M1'); self.signal.setText('ОЖИДАНИЕ'); self.signal_note.setText('Текущий анализ заблокирован: данные устарели либо в последних 200 свечах есть разрывы.')
                         self.m5.set('Заблокировано'); self.m15.set('Заблокировано'); self.m30.set('Заблокировано'); self.vol.set('Заблокировано')
                 else:
                     self.trend.set('НЕДОСТАТОЧНО ДАННЫХ',f'{len(candles)} из 200 свечей'); self.adaptive_status.set('WAIT','Нужно минимум 200 проверенных свечей'); self.signal.setText('ОЖИДАНИЕ')
             else:
                 self.adaptive_status.set('WAIT','Нет корректных свечей'); self.price.set('—','Нет корректных свечей'); self.chart.set_candles([]); self.pro_chart.set_candles([]); self.trend.set('—','Нет данных'); self.last_candle.set('—'); self.gaps.set(len(rep['gaps']))
-            if q['status']=='FRESH': self.market_badge.setText('● ДАННЫЕ СВЕЖИЕ'); self.market_badge.setStyleSheet(f'color:{GREEN}')
+            if self.connection_status != "CONNECTED": self.market_badge.setText("● ВОССТАНОВЛЕНИЕ"); self.market_badge.setStyleSheet(f"color:{AMBER}")
+            elif q['status']=='FRESH': self.market_badge.setText('● ДАННЫЕ СВЕЖИЕ'); self.market_badge.setStyleSheet(f'color:{GREEN}')
             elif q['status']=='STALE': self.market_badge.setText('● ДАННЫЕ УСТАРЕЛИ'); self.market_badge.setStyleSheet(f'color:{AMBER}')
             else: self.market_badge.setText('● ОШИБКА ДАННЫХ'); self.market_badge.setStyleSheet(f'color:{RED}')
             if self.observer.state() == QProcess.ProcessState.Running:
-                self.start_btn.setText('?  ?????????? ????')
+                self.start_btn.setText('Отключить поток')
 
                 if self.connection_status == "CONNECTED":
-                    self.feed.set("??????????", "Pocket Option DEMO")
+                    self.feed.set("ПОДКЛЮЧЕНО", "Pocket Option DEMO")
                 elif self.connection_status == "DISCONNECTED":
                     self.feed.set(
-                        "???????????????",
-                        "????? ????????; ???????? ??????????????"
+                        "ПЕРЕПОДКЛЮЧЕНИЕ",
+                        "Connection lost; reconnecting"
                     )
                 else:
                     self.feed.set(
-                        "???????????",
-                        "???????? ????????????? DEMO"
+                        "ПОДКЛЮЧЕНИЕ",
+                        "Waiting for DEMO connection"
                     )
             else:
-                self.feed.set("??????????", "????? ?? ???????")
-                self.start_btn.setText('?  ????????? ???? ??????')
+                self.feed.set("ОТКЛЮЧЕНО", "Поток не запущен")
+                self.start_btn.setText('Подключить поток')
         except Exception as e:
             self.last_quality = None
             self.last_adaptive_result = None
-            self.adaptive_status.set('WAIT', 'Ошибка проверки данных')
-            self.signal.setText('ОЖИДАНИЕ')
-            self.signal.setStyleSheet(f'color:{AMBER}')
+            self.adaptive_status.set('WAIT', 'Не удалось прочитать свечи')
             self.log('Ошибка обновления панели: '+str(e))
     @staticmethod
     def change(candles,minutes):
@@ -309,22 +543,22 @@ class HydraWindow(QMainWindow):
         return f'{(sample[-1]["close"]/sample[0]["close"]-1)*100:+.5f}%'
     def toggle_observer(self):
         if self.observer.state() == QProcess.ProcessState.Running:
-            self.log("????????????? ???? ??????...")
+            self.log("Stopping data feed...")
             self.observer.terminate()
             if not self.observer.waitForFinished(5000):
-                self.log("????????????? ????????? ???????.")
+                self.log("Force stopping observer.")
                 self.observer.kill()
                 self.observer.waitForFinished(3000)
             return
 
         if sys.platform != "win32":
-            QMessageBox.warning(self, "Windows", "??????? ?????????????? ? Windows.")
+            QMessageBox.warning(self, "Windows", "Windows only.")
             return
 
         token, accepted = QInputDialog.getText(
             self,
             "Pocket Option DEMO",
-            "??????? Guest Token:",
+            "Enter Guest Token:",
             QLineEdit.EchoMode.Password
         )
 
@@ -341,8 +575,8 @@ class HydraWindow(QMainWindow):
             if not observer_exe.exists():
                 QMessageBox.critical(
                     self,
-                    "??????? ?? ??????",
-                    f"?? ?????? ???? ????????:\n{observer_exe}"
+                    "Observer not found",
+                    f"Observer file not found:\n{observer_exe}"
                 )
                 return
             program = str(observer_exe)
@@ -352,8 +586,8 @@ class HydraWindow(QMainWindow):
             if not python.exists():
                 QMessageBox.critical(
                     self,
-                    "Python ?? ??????",
-                    f"?? ?????? ?????????????:\n{python}"
+                    "Python not found",
+                    f"Interpreter not found:\n{python}"
                 )
                 return
             program = str(python)
@@ -365,83 +599,248 @@ class HydraWindow(QMainWindow):
 
         env = QProcessEnvironment.systemEnvironment()
         env.insert("HYDRA_GUEST_TOKEN", token)
+        self.feed_marker = DATA.parent / f"feed-{uuid.uuid4().hex}.json"
+        env.insert("HYDRA_V7_FEED_MARKER", str(self.feed_marker))
         self.observer.setProcessEnvironment(env)
         self.observer.setWorkingDirectory(str(BASE))
         self.connection_status = "CONNECTING"
-        self.connection.setText("???????????: ???????????????...")
+        self.connection.setText("Connecting...")
         self.observer.start(program, arguments)
 
         if not self.observer.waitForStarted(5000):
             self.connection_status = "STOPPED"
+            self.feed_session = None
             QMessageBox.critical(
                 self,
-                "?????? ???????",
-                "?? ??????? ????????? ???????. ??????? ??????."
+                "Startup error",
+                "Unable to start observer. Check the log."
             )
             return
 
-        self.log("??????? ????? Guest Feed Collector.")
-        self.connection.setText("???????????: ??????...")
+        self.log("Guest Feed Collector started.")
+        self.connection.setText("Starting...")
 
     def process_live_candidate_signals(self, live_candle, tick_time, price):
-        """Evaluate a completed M5 trigger with the first live M1 candle as entry reference."""
         if self.connection_status != "CONNECTED":
             return
-        q = self.last_quality
-        if not completed_window_ready(q, datetime.now(timezone.utc)):
-            return
-        completed = q.get("candles", [])
-        if len(completed) < 275:
+        now = datetime.now(timezone.utc)
+        entry = now.replace(second=0, microsecond=0)
+        if (live_candle["time"] != entry or self.last_live_signal_minute == entry
+                or not -2 <= (now - tick_time).total_seconds() <= 5
+                or not 0 <= (now - entry).total_seconds() <= 8):
             return
         try:
-            last_time = completed[-1]["time"].astimezone(timezone.utc)
-            live_time = live_candle["time"].astimezone(timezone.utc)
-            tick_utc = tick_time.astimezone(timezone.utc)
-            tick_age = (datetime.now(timezone.utc) - tick_utc).total_seconds()
-            if (live_time - last_time) != timedelta(minutes=1) or tick_age < -2 or tick_age > 5:
+            if not completed_window_ready(self.last_quality, now):
+                # The collector flushes the closed candle before emitting a tick.
+                self.last_quality = load_and_check(DATA, now=now)
+            if not completed_window_ready(self.last_quality, now):
                 return
-            if self.last_live_signal_minute == live_time:
+            self.last_live_signal_minute = entry
+            selected, reason = evaluate(self.last_quality["candles"], entry)
+            self.last_adaptive_result = selected, reason
+            if selected is None:
+                self.adaptive_status.set("READY", reason)
+                self.signal.setText("WAIT")
                 return
-            self.last_live_signal_minute = live_time
-            recent = completed[-200:]
-            if any((b["time"] - a["time"]).total_seconds() != 60 for a, b in zip(recent[:-1], recent[1:])):
+            self.adaptive_status.set(selected.id, reason)
+            self.signal.setText(f"{selected.direction} · {selected.expiry} мин")
+            self.signal_note.setText(reason)
+            if (not self.demo_autotrade_enabled or not self.execution_ready
+                    or self.execution_pending
+                    or self.execution_worker.state() != QProcess.ProcessState.Running):
                 return
-            demo_completed = [
-                DemoCandle(c["time"].astimezone(timezone.utc), float(c["open"]),
-                           float(c["high"]), float(c["low"]), float(c["close"]))
-                for c in completed
-            ]
-            live_demo = DemoCandle(live_time, float(live_candle["open"]),
-                                   float(live_candle["high"]), float(live_candle["low"]),
-                                   float(live_candle["close"]))
-            adaptive = self.candidate_monitor.process(
-                demo_completed + [live_demo], feed_ok=True,
-                completed_candles=demo_completed, allow_new_signals=True,
-                eligible_candidates=self.demo_eligible_candidates if self.demo_autotrade_enabled else None
-            )
-            self.last_adaptive_result = adaptive
-            selected = adaptive.get("selected_candidate")
-            regime = adaptive.get("regime", "UNKNOWN")
-            self.adaptive_status.set(
-                f"{regime}  /  {selected or 'WAIT'}",
-                adaptive.get("selection_reason", "Нет подтверждённой статистики")
-            )
-            for signal in adaptive.get("new_signal_records", []):
-                if selected != signal.get("candidate_id") or not self.demo_autotrade_enabled:
-                    continue
-                if self.execution_worker.state() != QProcess.ProcessState.Running:
-                    continue
-                payload = {
-                    "candidate_id": signal["candidate_id"], "direction": signal["direction"],
-                    "signal_time": signal["signal_time"], "entry_time": signal["entry_time"],
-                    "expiry_minutes": int(signal["expiry_minutes"]),
-                    "tick_time": tick_utc.isoformat(), "entry_price": float(price)
-                }
-                self.execution_worker.write((json.dumps(payload, separators=(",", ":")) + "\n").encode("utf-8"))
-                self.execution_worker.waitForBytesWritten(1000)
-                self.log(f"DEMO: сигнал {signal['candidate_id']} {signal['direction']} передан исполнителю; ожидается проверка брокера.")
+            payload = {
+                "candidate_id": selected.id, "direction": selected.direction,
+                "signal_time": (entry - timedelta(minutes=1)).isoformat(),
+                "entry_time": entry.isoformat(), "expiry_minutes": selected.expiry,
+                "tick_time": tick_time.isoformat(), "entry_price": price,
+                "feed_session": self.feed_session,
+            }
+            written = self.execution_worker.write(json.dumps(payload).encode("utf-8") + b"\n")
+            self.execution_pending = written > 0
         except Exception as exc:
-            self.log("DEMO signal pipeline blocked: " + str(exc))
+            self.adaptive_status.set("WAIT", "Ошибка вычисления V7")
+            self.log(f"Сигнал V7 заблокирован: {exc}")
+
+    def resume_risk_stop(self):
+        from hydra_demo.risk_control import manual_resume
+
+        if (
+            self.demo_autotrade_enabled
+            or self.execution_worker.state()
+            != QProcess.ProcessState.NotRunning
+        ):
+            QMessageBox.warning(
+                self, "DEMO",
+                "Stop the execution worker first."
+            )
+            return
+
+        path = BASE / "observer_data" / "demo_execution_state.json"
+
+        if not path.exists():
+            QMessageBox.information(
+                self, "DEMO", "No saved risk stop."
+            )
+            return
+
+        try:
+            state = json.loads(path.read_text(encoding="utf-8"))
+
+            if not isinstance(state, dict):
+                raise RuntimeError("Invalid execution state")
+
+            if not isinstance(state.get("signals"), dict):
+                raise RuntimeError("Invalid signal state")
+
+            if state.get("halted") or any(
+                not isinstance(item, dict)
+                or item.get("status") != "CLOSED"
+                for item in state["signals"].values()
+            ):
+                raise RuntimeError(
+                    "Unresolved order requires manual review"
+                )
+
+            if not state.get("risk_stop_reason"):
+                QMessageBox.information(
+                    self, "DEMO", "No active risk stop."
+                )
+                return
+
+            answer = QMessageBox.question(
+                self,
+                "DEMO RISK RESET",
+                "Reset consecutive losses and risk stop? "
+                "Daily financial result will be preserved. "
+                "Trading will remain disabled.",
+                QMessageBox.StandardButton.Yes
+                | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+
+            manual_resume(state)
+
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(state, ensure_ascii=False, indent=2),
+                encoding="utf-8"
+            )
+            tmp.replace(path)
+
+            self.log("DEMO risk stop manually reset")
+
+            QMessageBox.information(
+                self, "DEMO",
+                "Risk stop reset. Trading remains disabled."
+            )
+
+        except Exception as exc:
+            QMessageBox.critical(
+                self, "Risk reset blocked", str(exc)
+            )
+
+    def load_risk_settings(self):
+        from hydra_demo.risk_control import RiskConfig
+
+        path = BASE / "observer_data" / "risk_settings.json"
+
+        if not path.exists():
+            return RiskConfig()
+
+        return RiskConfig(
+            **json.loads(path.read_text(encoding="utf-8"))
+        )
+
+    def open_risk_settings(self):
+        from PySide6.QtWidgets import (
+            QDialog, QFormLayout, QCheckBox,
+            QDialogButtonBox,
+        )
+        from dataclasses import asdict
+        from hydra_demo.risk_control import RiskConfig
+
+        if (
+            self.demo_autotrade_enabled
+            or self.execution_worker.state()
+            != QProcess.ProcessState.NotRunning
+        ):
+            QMessageBox.warning(
+                self, "DEMO",
+                "Stop DEMO trading before changing risk settings."
+            )
+            return
+
+        try:
+            config = self.load_risk_settings()
+        except Exception as exc:
+            QMessageBox.critical(self, "Risk settings", str(exc))
+            return
+
+        dialog = QDialog(self)
+        dialog.setWindowTitle("DEMO RISK SETTINGS")
+        dialog.setMinimumWidth(420)
+
+        layout = QFormLayout(dialog)
+
+        daily_enabled = QCheckBox("Enable daily loss limit")
+        daily_enabled.setChecked(config.daily_enabled)
+
+        daily_limit = QSpinBox()
+        daily_limit.setRange(1, 10000)
+        daily_limit.setValue(config.daily_limit_units)
+        daily_limit.setEnabled(config.daily_enabled)
+        daily_enabled.toggled.connect(daily_limit.setEnabled)
+
+        streak_enabled = QCheckBox("Enable consecutive loss limit")
+        streak_enabled.setChecked(config.streak_enabled)
+
+        streak_limit = QSpinBox()
+        streak_limit.setRange(1, 10000)
+        streak_limit.setValue(config.streak_limit)
+        streak_limit.setEnabled(config.streak_enabled)
+        streak_enabled.toggled.connect(streak_limit.setEnabled)
+
+        layout.addRow(daily_enabled)
+        layout.addRow("Daily limit (stake units)", daily_limit)
+        layout.addRow(streak_enabled)
+        layout.addRow("Consecutive losses", streak_limit)
+
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Save
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(dialog.accept)
+        buttons.rejected.connect(dialog.reject)
+        layout.addRow(buttons)
+
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+
+        config = RiskConfig(
+            daily_enabled=daily_enabled.isChecked(),
+            daily_limit_units=daily_limit.value(),
+            streak_enabled=streak_enabled.isChecked(),
+            streak_limit=streak_limit.value(),
+        )
+
+        path = BASE / "observer_data" / "risk_settings.json"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(
+                json.dumps(asdict(config), indent=2),
+                encoding="utf-8"
+            )
+            tmp.replace(path)
+        except OSError as exc:
+            QMessageBox.critical(self, "Risk settings", str(exc))
+            return
+
+        self.log("DEMO risk settings saved")
 
     def toggle_demo_autotrade(self):
         if self.demo_autotrade_enabled:
@@ -460,13 +859,13 @@ class HydraWindow(QMainWindow):
         stake = self.stake_spin.value()
         answer = QMessageBox.question(
             self,
-            "????????? DEMO-???????????????",
+            "DEMO confirmation",
             (
-                "DEMO TEST MODE. ?????? DEMO EURUSD ??? OTC.\\n\\n"
-                f"?????? ????? ??????: {stake} ??????.\\n"
-                f"??????? ????: {stake * 3} ?????? (3 ?????? ??????).\\n"
-                "??? ???????????, ???????? ???? ???????? ???????. "
-                "REAL ????????. ????????? DEMO-???????????????"
+                "DEMO TEST MODE. EURUSD only. REAL and OTC prohibited.\n\n"
+                f"Stake: {stake}.\n"
+                "Limits are configured in risk settings.\n"
+                "Low payout is permitted in DEMO test mode.\n"
+                "Enable automatic DEMO trading?"
             ),
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No
@@ -480,8 +879,33 @@ class HydraWindow(QMainWindow):
         env.insert("HYDRA_ALLOW_OTC", "0")
         env.insert("HYDRA_DEMO_TEST_MODE", "1")
         env.insert("HYDRA_DEMO_STAKE", str(stake))
+
+        try:
+            risk = self.load_risk_settings()
+        except Exception as exc:
+            QMessageBox.critical(self, "Risk settings", str(exc))
+            return
+
+        env.insert(
+            "HYDRA_DAILY_LIMIT_ENABLED",
+            "1" if risk.daily_enabled else "0"
+        )
+        env.insert(
+            "HYDRA_DAILY_LIMIT_UNITS",
+            str(risk.daily_limit_units)
+        )
+        env.insert(
+            "HYDRA_STREAK_LIMIT_ENABLED",
+            "1" if risk.streak_enabled else "0"
+        )
+        env.insert(
+            "HYDRA_STREAK_LIMIT",
+            str(risk.streak_limit)
+        )
+        env.insert("HYDRA_V7_FEED_MARKER", str(self.feed_marker))
         self.execution_worker.setProcessEnvironment(env)
-        self.demo_eligible_candidates = set()
+        self.execution_ready = False
+        self.execution_pending = False
         if getattr(sys, "frozen", False):
             worker_exe = BASE / "HydraDemoExecution" / "HydraDemoExecution.exe"
             if not worker_exe.exists():
@@ -500,7 +924,7 @@ class HydraWindow(QMainWindow):
             return
         self.demo_autotrade_enabled = True
         self.demo_btn.setText("DEMO АВТО: ВКЛ")
-        self.log(f"DEMO auto-execution enabled. Stake={stake}; daily stop={stake * 3} units. REAL/OTC remain blocked.")
+        self.log(f"V7 DEMO запущен. Ставка {stake}, лимиты из настроек риска.")
 
     def read_execution_output(self):
         chunk = bytes(self.execution_worker.readAllStandardOutput()).decode("utf-8", "replace")
@@ -513,20 +937,41 @@ class HydraWindow(QMainWindow):
             if line.startswith("HYDRA_EXECUTION|"):
                 try:
                     payload = json.loads(line.split("|", 1)[1])
-                    market = payload.get("market")
-                    if isinstance(market, dict):
-                        expiry_seconds = set(market.get("timeframes_seconds", []))
-                        if market.get("status") == "ACTIVE":
-                            expiry_by_candidate = {
-                                "CAND-001": 300, "CAND-008": 1800,
-                                "CAND-010": 3600, "CAND-012": 300, "CAND-014": 1800
-                            }
-                            self.demo_eligible_candidates = {
-                                candidate_id for candidate_id, expiry in expiry_by_candidate.items()
-                                if expiry in expiry_seconds
-                            }
-                        else:
-                            self.demo_eligible_candidates = set()
+                    if payload.get("status") == "BALANCE":
+                        from decimal import Decimal
+                        try:
+                            balance = Decimal(str(payload.get("balance")))
+                            if (
+                                payload.get("mode") == "DEMO"
+                                and balance.is_finite()
+                                and balance >= 0
+                            ):
+                                formatted = f"{balance:,.2f}".replace(",", " ")
+                                self.demo_balance_card.set(
+                                    formatted, "Confirmed by broker"
+                                )
+                            else:
+                                self.demo_balance_card.set(
+                                    "---", "Balance not confirmed"
+                                )
+                        except (ArithmeticError, ValueError):
+                            self.demo_balance_card.set(
+                                "---", "Invalid balance"
+                            )
+
+                    elif payload.get("status") == "BALANCE_UNAVAILABLE":
+                        self.demo_balance_card.set(
+                            "---", "Balance unavailable"
+                        )
+
+                    self.update_demo_trade_panel(payload)
+                    status = payload.get("status")
+                    if status == "READY":
+                        self.execution_ready = True
+                    elif status in {"RECONNECTING", "HALTED", "RISK_STOP", "ERROR", "STOPPED"}:
+                        self.execution_ready = False
+                    if status in {"REJECTED", "CLOSED", "DUPLICATE_BLOCKED", "SIGNAL_DONE"}:
+                        self.execution_pending = False
                     self.log("DEMO исполнитель: " + str(payload))
                     if payload.get("status") == "STOPPED":
                         self.demo_autotrade_enabled = False
@@ -542,14 +987,21 @@ class HydraWindow(QMainWindow):
             self.log("DEMO исполнитель stderr: " + text[-1000:])
 
     def execution_finished(self, code, status):
+        self.demo_balance_card.set("---", "Disconnected")
+        if self.trade_active:
+            self.trade_active = False
+            self.trade_expiry_timestamp = None
+            self.trade_cards["status"].set(
+                "UNCONFIRMED", "Worker disconnected"
+            )
+            self.trade_cards["remaining"].set("---")
         self.demo_autotrade_enabled = False
-        self.demo_eligible_candidates = None
+        self.execution_ready = False
+        self.execution_pending = False
         self.demo_btn.setText("DEMO АВТО: ВЫКЛ")
         self.log(f"DEMO исполнитель завершён; code={code}, status={status}.")
 
     def handle_live_tick(self, payload):
-        if self.connection_status != "CONNECTED":
-            return
         try:
             tick_time = datetime.fromisoformat(payload["time"])
             minute = datetime.fromisoformat(payload["minute"])
@@ -581,28 +1033,30 @@ class HydraWindow(QMainWindow):
             if tick_time.tzinfo is None or minute.tzinfo is None:
                 raise ValueError("LIVE timestamps must include timezone")
 
+            if self.connection_status != "CONNECTED":
+                return
+            if minute.astimezone(timezone.utc) != tick_time.astimezone(timezone.utc).replace(second=0, microsecond=0):
+                raise ValueError("Tick minute mismatch")
             now = datetime.now(timezone.utc)
-            tick_utc = tick_time.astimezone(timezone.utc)
-            boundary = now.replace(second=0, microsecond=0)
-            age = (now - tick_utc).total_seconds()
-            if not -2 <= age <= 5 or minute != boundary or tick_utc.replace(second=0, microsecond=0) != boundary:
+            if (minute != now.replace(second=0, microsecond=0)
+                    or not -2 <= (now - tick_time).total_seconds() <= 5):
                 return
             self.live_price = price
             self.live_candle = candle
 
             self.price.set(
                 f"{price:.5f}",
-                "??????? ???? ? Pocket Option DEMO"
+                "Current price - Pocket Option DEMO"
             )
 
+            self.process_live_candidate_signals(candle, tick_time, price)
             if self.last_quality is not None:
                 candles = self.last_quality["candles"]
                 self.chart.set_candles(candles, candle)
                 self.pro_chart.set_candles(candles, candle)
-                self.process_live_candidate_signals(candle, tick_time, price)
 
         except (KeyError, TypeError, ValueError, OverflowError) as exc:
-            self.log("???????????? LIVE-?????????: " + str(exc))
+            self.log("LIVE processing error: " + str(exc))
 
     def read_observer(self):
         chunk = bytes(
@@ -630,38 +1084,35 @@ class HydraWindow(QMainWindow):
                         raise ValueError("Unknown connection status")
 
                     self.connection_status = status
+                    self.feed_session = payload.get("time") if status == "CONNECTED" else None
                     if status != "CONNECTED":
-                        self.live_price = None
-                        self.live_candle = None
                         self.last_quality = None
                         self.last_adaptive_result = None
-                        self.adaptive_status.set("WAIT", "Соединение отсутствует")
-                        self.signal.setText("ОЖИДАНИЕ")
-                        self.signal.setStyleSheet(f"color:{AMBER}")
+                        self.live_price = None
+                        self.live_candle = None
+                        self.adaptive_status.set("WAIT", "Восстановление 275 закрытых свечей")
+                        self.signal.setText("WAIT")
 
                     if status == "CONNECTING":
-                        self.connection.setText("???????????: ???????????????...")
-                        self.log("DEMO: ??????????????? ??????????.")
+                        self.connection.setText("Connecting...")
+                        self.log("DEMO: connecting.")
                     elif status == "CONNECTED":
-                        if not self._adaptive_session_started:
-                            self.candidate_monitor.started_at = datetime.now(timezone.utc)
-                            self._adaptive_session_started = True
-                        self.connection.setText("???????????: DEMO ???????")
-                        self.log("DEMO: ?????????? ???????.")
+                        self.connection.setText("DEMO connected")
+                        self.log("DEMO: connection confirmed.")
                     elif status == "DISCONNECTED":
                         self.live_price = None
                         self.live_candle = None
                         self.connection.setText(
-                            "???????????: ????????, ???????????????..."
+                            "Connection lost, reconnecting..."
                         )
                         self.log(
-                            "DEMO: ????? ????????. "
+                            "DEMO: connection lost. "
                             + str(payload.get("details", ""))
                         )
 
                     self.refresh_data()
                 except (json.JSONDecodeError, TypeError, ValueError) as exc:
-                    self.log("???????????? HYDRA_STATUS: " + str(exc))
+                    self.log("HYDRA_STATUS error: " + str(exc))
                 continue
 
             if line.startswith("HYDRA_TICK|"):
@@ -669,7 +1120,7 @@ class HydraWindow(QMainWindow):
                     payload = json.loads(line[len("HYDRA_TICK|"):])
                     self.handle_live_tick(payload)
                 except json.JSONDecodeError as exc:
-                    self.log("?????? LIVE JSON: " + str(exc))
+                    self.log("LIVE JSON error: " + str(exc))
                 continue
 
             self.log(line)
@@ -678,7 +1129,7 @@ class HydraWindow(QMainWindow):
     def read_observer_err(self):
         text = bytes(self.observer.readAllStandardError()).decode('utf-8', 'replace').strip()
         if text:
-            self.log('???????: ' + text)
+            self.log("Observer: " + text)
 
     def observer_finished(self, *args):
         if self.execution_worker.state() == QProcess.ProcessState.Running:
@@ -688,16 +1139,24 @@ class HydraWindow(QMainWindow):
         self.live_price = None
         self.live_candle = None
         self.connection_status = "STOPPED"
+        self.feed_session = None
         self.last_quality = None
         self.last_adaptive_result = None
+        self._offline_history_key = None
         self.observer_stdout_buffer = ''
-        code = args[0] if args else '??????????'
-        self.log(f'??????? ??????????. ???: {code}')
+        marker = getattr(self, "feed_marker", None)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+        code = args[0] if args else "unknown"
+        self.log(f"Observer stopped. Code: {code}")
         self.connection.setText('Подключение: отключено')
-        self.start_btn.setText('?  ????????? ???? ??????')
+        self.start_btn.setText('Подключить поток')
         self.refresh_data()
 
     def run_ai(self):
+        if self.connection_status != "CONNECTED":
+            QMessageBox.warning(self, "Анализ недоступен", "Подключите демопоток.")
+            return
         if self.ai.state()==QProcess.ProcessState.Running: return
         q=self.last_quality
         if not q or q['status']!='FRESH' or len(q['candles'])<200:
@@ -724,6 +1183,9 @@ class HydraWindow(QMainWindow):
             arguments = ["-u", str(BASE / "hydra_ai_analyzer.py")]
 
         self.ai_output.append('\nStarting local Qwen 2.5 7B analysis...')
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("HYDRA_V7_ANALYSIS_ARCHIVE", str(DATA))
+        self.ai.setProcessEnvironment(env)
         self.ai.start(program, arguments)
         self.analyze_btn.setEnabled(False)
         self.ai_status.set("RUNNING", "Waiting for Ollama response")
@@ -769,8 +1231,12 @@ def main():
     w.setWindowIcon(QIcon(str(Path(__file__).resolve().parent / "logo.ico")))
     w.show()
 
-    sys.exit(app.exec())
+    return app.exec()
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        with process_lock(BASE / ".hydra-v7-app.lock"):
+            sys.exit(main())
+    except OSError as exc:
+        sys.exit(f"HydraAI V7 is open or installation is in progress: {exc}")

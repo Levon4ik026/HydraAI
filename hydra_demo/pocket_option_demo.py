@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import math
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -33,6 +34,14 @@ class PocketOptionDemoAdapter:
         self._quote_price = None
         self._quote_at = None
         self._order_lock = asyncio.Lock()
+        self.on_deal_opened = None
+        self._demo_balance = None
+        self._balance_at = None
+        self._balance_event = asyncio.Event()
+
+    @property
+    def connected(self):
+        return self._connected and self.client is not None and self.client.is_authorized
 
     async def connect(self):
         if os.name != "nt":
@@ -85,7 +94,24 @@ class PocketOptionDemoAdapter:
         async def on_connect():
             await client.emit.auth(authorization)
 
+        async def on_disconnect(_reason=None):
+            self._connected = False
+
+        async def on_balance_update(event):
+            if getattr(event, "is_demo", None) not in (1, True):
+                return
+            try:
+                balance = Decimal(str(event.balance))
+                if balance.is_finite() and balance >= 0:
+                    self._demo_balance = balance
+                    self._balance_at = datetime.now(timezone.utc)
+                    self._balance_event.set()
+            except (ArithmeticError, ValueError, AttributeError):
+                return
+
+        client.on.balance_success_update(on_balance_update)
         client.on.connect(on_connect)
+        client.on.disconnect(on_disconnect)
         assets = MemoryAssetsStorage(client)
 
         async def on_assets_update(_items):
@@ -128,10 +154,31 @@ class PocketOptionDemoAdapter:
         self._connected = True
         return True
 
+    async def get_demo_balance(self, timeout=10):
+        if not self._connected or self.client is None:
+            raise DemoAdapterError("DEMO adapter is not connected")
+        if not self.client.is_authorized:
+            raise DemoAdapterError("DEMO authorization not confirmed")
+
+        self._balance_event.clear()
+
+        await self.client.emit.update_balance()
+
+        try:
+            await asyncio.wait_for(
+                self._balance_event.wait(), timeout=timeout
+            )
+        except asyncio.TimeoutError as exc:
+            raise DemoAdapterError(
+                "DEMO balance confirmation timeout"
+            ) from exc
+
+        return self._demo_balance
+
     async def get_market_snapshot(self):
         """Return broker metadata only when updateAssets was observed recently."""
         from pocket_option.models import Asset
-        if not self._connected or self.assets is None:
+        if not self.connected or self.assets is None:
             return {"status": "DISCONNECTED", "reason": "adapter is not connected"}
         if self._asset_update_at is None:
             return {"status": "UNKNOWN", "reason": "no updateAssets event received"}
@@ -195,12 +242,12 @@ class PocketOptionDemoAdapter:
                             expected_price: float | Decimal | None = None):
         if os.getenv("HYDRA_DEMO_AUTOTRADE") != "1":
             raise DemoAdapterError("orders disabled: explicit HYDRA_DEMO_AUTOTRADE=1 is required")
-        if not self._connected or self.client is None or self.storage is None:
+        if not self.connected or self.storage is None:
             raise DemoAdapterError("adapter is not connected")
         if direction not in {"CALL", "PUT"}:
             raise DemoAdapterError("direction must be CALL or PUT")
-        if expiry_minutes not in {5, 30, 60}:
-            raise DemoAdapterError("expiry must be 5, 30 or 60 minutes")
+        if type(expiry_minutes) is not int or not 1 <= expiry_minutes <= 60:
+            raise DemoAdapterError("expiry must be a whole number from 1 to 60 minutes")
         snapshot = await self.get_market_snapshot()
         if snapshot.get("status") != "ACTIVE":
             raise DemoAdapterError(f"live market gate rejected order: {snapshot.get('status')} / {snapshot.get('reason')}")
@@ -263,10 +310,67 @@ class PocketOptionDemoAdapter:
             try:
                 open_price = Decimal(str(getattr(deal, "open_price", "0")))
                 open_timestamp = float(getattr(deal, "open_timestamp", 0))
-                if not open_price.is_finite() or open_price <= 0 or not (open_timestamp > 0):
+                if not open_price.is_finite() or open_price <= 0 or not math.isfinite(open_timestamp) or open_timestamp <= 0:
                     raise ValueError("invalid open price/timestamp")
             except Exception as exc:
                 raise DemoAdapterError("broker response lacks a valid actual open price/timestamp; lock remains engaged") from exc
+
+            broker_expiry = None
+
+            try:
+                close_time = deal.close_time
+                if close_time.tzinfo is not None:
+                    value = close_time.timestamp()
+                    if math.isfinite(value) and value > open_timestamp:
+                        broker_expiry = value
+            except (AttributeError, ValueError, OverflowError, OSError):
+                pass
+
+            broker_payout = None
+
+            try:
+                value = Decimal(str(deal.percent_profit))
+                if value.is_finite() and 0 <= value <= 100:
+                    broker_payout = value
+            except (ArithmeticError, ValueError, AttributeError):
+                pass
+
+            if self.on_deal_opened is not None:
+                self.on_deal_opened({
+                    "deal_id": str(getattr(deal, "id", "")),
+                    "symbol": "EURUSD",
+                    "mode": "DEMO",
+                    "direction": direction,
+                    "amount": self.amount,
+                    "open_price": str(open_price),
+                    "open_timestamp": open_timestamp,
+                    "expiry_minutes": expiry_minutes,
+                    "estimated_expiry_timestamp": (
+                        broker_expiry
+                        if broker_expiry is not None
+                        else open_timestamp + expiry_minutes * 60
+                    ),
+                    "expiry_source": (
+                        "broker" if broker_expiry is not None
+                        else "estimated"
+                    ),
+                    "payout_percent": float(
+                        broker_payout if broker_payout is not None
+                        else payout * 100
+                    ),
+                    "payout_source": (
+                        "broker_deal" if broker_payout is not None
+                        else "market_snapshot"
+                    ),
+                    "potential_profit": str(
+                        Decimal(str(self.amount)) * (
+                            broker_payout / Decimal("100")
+                            if broker_payout is not None
+                            else payout
+                        )
+                    ),
+                    "currency": str(getattr(deal, "currency", "")),
+                })
 
             try:
                 result = await self.storage.check_deal_result(
@@ -316,6 +420,10 @@ class PocketOptionDemoAdapter:
                 "is_demo": True,
                 "closed": True,
                 "profit": str(getattr(result, "profit", "")),
+                "percent_profit": float(result.percent_profit),
+                "percent_loss": float(result.percent_loss),
+                "currency": str(result.currency),
+                "close_timestamp": float(result.close_timestamp),
                 "open_price": str(getattr(deal, "open_price", "")),
                 "close_price": str(getattr(result, "close_price", "")),
                 "open_timestamp": float(getattr(deal, "open_timestamp", 0)),
@@ -325,6 +433,7 @@ class PocketOptionDemoAdapter:
         if self.client is not None:
             await self.client.disconnect()
         self._connected = False
+        self._balance_event.clear()
         self.client = None
         self.storage = None
         self.assets = None

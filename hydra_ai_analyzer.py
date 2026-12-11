@@ -1,8 +1,9 @@
-﻿
+
 import json
 import os
 import re
-import subprocess
+import io
+from contextlib import redirect_stdout
 import sys
 import urllib.request
 import urllib.error
@@ -10,15 +11,18 @@ import urllib.error
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 
-from hydra_data_quality import load_and_check
+from hydra_data_quality import load_and_check as load_live_archive
+from hydra_demo.offline_quality import load_and_check as load_verified_archive
 
 
 if getattr(sys, "frozen", False):
     BASE_DIR = Path(sys.executable).resolve().parent.parent
 else:
     BASE_DIR = Path(__file__).resolve().parent
-CSV_FILE = BASE_DIR / "observer_data" / "eurusd_guest_candles.csv"
-LOG_FILE = BASE_DIR / "observer_data" / "ai_analysis_log.txt"
+live_archive = os.getenv("HYDRA_V7_ANALYSIS_ARCHIVE")
+CSV_FILE = (Path(live_archive) if live_archive
+            else BASE_DIR / "observer_data" / "verified" / "eurusd_verified_candles.csv")
+load_and_check = load_live_archive if live_archive else load_verified_archive
 
 MODEL = "qwen2.5:7b"
 OLLAMA_URL = "http://localhost:11434/api/generate"
@@ -69,51 +73,14 @@ def prepare_candles(candles):
     return prepared
 
 
-def get_technical_metrics():
-    """????????? ??????????? ?????? ? ???????? ?? ???????."""
-
-    frozen = getattr(sys, "frozen", False)
-
-    if frozen:
-        if not TECHNICAL_EXE.exists():
-            raise RuntimeError(
-                f"Technical EXE not found: {TECHNICAL_EXE}"
-            )
-        command = [str(TECHNICAL_EXE)]
-        output_encoding = "cp1251"
-    else:
-        command = [sys.executable, str(TECHNICAL_SCRIPT)]
-        output_encoding = "utf-8"
-
-    result = subprocess.run(
-        command,
-        cwd=str(BASE_DIR),
-        capture_output=True,
-        text=False,
-        env={**os.environ, "PYTHONIOENCODING": "utf-8"},
-        timeout=60,
-    )
-
-    stdout = result.stdout.decode(
-        output_encoding, errors="replace"
-    )
-    stderr = result.stderr.decode(
-        output_encoding, errors="replace"
-    )
-
-    if result.returncode != 0:
-        details = (stdout + "\\n" + stderr).strip()
-        raise RuntimeError(
-            f"Technical module returned code {result.returncode}.\\n"
-            + details[-4000:]
-        )
-
-    report = stdout.strip()
-
-    if not report:
-        raise RuntimeError("Technical module returned an empty report.")
-
-    return report
+def get_technical_metrics(snapshot):
+    from hydra_technical_metrics import main as technical_main
+    output = io.StringIO()
+    with redirect_stdout(output):
+        code = technical_main(snapshot)
+    if code != 0 or not output.getvalue().strip():
+        raise RuntimeError(f"Technical calculation failed: {code}")
+    return output.getvalue().strip()
 
 
 def build_prompt(technical_report, candles, gaps):
@@ -364,8 +331,8 @@ def main():
     # 3. Подготовка только проверенных свечей.
     prepared_candles = prepare_candles(recent)
 
-    # 4. Технический скрипт проверяет данные повторно.
-    technical_report = get_technical_metrics()
+    # 4. Технический расчёт использует тот же снимок данных.
+    technical_report = get_technical_metrics(result)
 
     print("\n--- ТЕХНИЧЕСКИЙ РАСЧЁТ PYTHON ---\n")
     print(technical_report)
@@ -409,8 +376,13 @@ def main():
     # 6. Только теперь обращаемся к Ollama.
     print("\nОтправляю проверенные данные в локальную модель...")
 
-    with urllib.request.urlopen(request, timeout=300) as response:
-        result = json.loads(response.read().decode("utf-8"))
+    with urllib.request.urlopen(request, timeout=120) as response:
+        raw = response.read(2_000_001)
+        if len(raw) > 2_000_000:
+            raise RuntimeError("Ollama response too large")
+        result = json.loads(raw.decode("utf-8"))
+    if not isinstance(result, dict) or result.get("error") or not isinstance(result.get("response"), str):
+        raise RuntimeError("Invalid Ollama response")
 
     answer = result.get("response", "").strip()
 

@@ -1,0 +1,61 @@
+name: HydraAI V7 integration and Windows installer
+on:
+  push:
+    branches: [integration/v7-offline-279]
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  regression:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    env:
+      QT_QPA_PLATFORM: offscreen
+      HYDRA_DEMO_AUTOTRADE: '0'
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libegl1 libgl1
+      - run: python -m pip install -r installer/windows-deps.txt PySide6-Essentials==6.8.3 pytest==8.4.2
+      - run: python -m pytest -q
+      - if: runner.os == 'Windows'
+        run: python -m pip install keyring==25.7.0 ./vendor/pocket_option-0.4.0-py3-none-any.whl
+      - if: runner.os == 'Windows'
+        run: python -m pip download --only-binary=:all: --dest wheels -r installer/windows-deps.txt
+      - if: runner.os == 'Windows'
+        run: python installer/build_windows.py --wheels wheels --output dist/HydraAI_V7_Setup.cmd
+      - if: runner.os == 'Windows'
+        run: python installer/check_windows.py dist/HydraAI_V7_Setup.cmd
+      - if: runner.os == 'Windows'
+        uses: actions/upload-artifact@v4
+        with:
+          name: HydraAI-V7-Windows-x64
+          path: dist/HydraAI_V7_Setup.cmd
+          compression-level: 0
+          if-no-files-found: error
+  provenance:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: market-atlas-v3
+          run-id: 48054537014
+          github-token: ${{ github.token }}
+          path: atlas-v3
+      - uses: actions/download-artifact@v4
+        with:
+          name: market-atlas-v6
+          run-id: 48139052686
+          github-token: ${{ github.token }}
+          path: atlas-v6
+      - run: python installer/check_v7_provenance.py atlas-v3/winners.json atlas-v6/winners.json

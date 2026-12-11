@@ -1,0 +1,47 @@
+{
+  "main.py": [
+    "b434fdf9227161cfd15fee9a2b80e5639781f04a786551921111819c6510955e"
+  ],
+  "guest_feed_reconnect.py": [
+    "50fe633549a879b0fa6aeda9a2d9f7e87ba8106b70054bd2c9d8e88b3ed573dd",
+    "968ccef5550c1e1f2d078c09637613a2c8da8f5ea104fa5f917f82fa7ec602f7"
+  ],
+  "hydra_data_quality.py": [
+    "12ec784cb741193ffbbd6c02e3b4a5891c5f89ab33963a8a30b3d8ec6631ba2e",
+    "2b42f919a860fb87f0cf88f95ab720edef5eb2956b29a1468a9bd34058dab0c2"
+  ],
+  "hydra_demo/candle_archive.py": [
+    null,
+    "ff599e93d25b81ad6a624864e047e43becc24c666c44bf6fd4035e4bb3140a85"
+  ],
+  "hydra_demo/market_calendar.py": [
+    "25fa4416c4656cd9edc1880d1367dfb05500d4b2d44753d9fc834f6c06d89141",
+    null
+  ],
+  "hydra_demo/pocket_option_demo.py": [
+    "f5fc9ff261237ebfcc633ce1bdf433af7717cc883dd96cf18dfab4b64fdc4e52",
+    null
+  ],
+  "hydra_demo/risk_control.py": [
+    "de42caa410ed6915e8a3151b7e40ad3572aaac1e2d4dfa5eb6c537b13c0cf276",
+    null
+  ],
+  "hydra_demo/feed_staging.py": [
+    "744b63eefdc9bfaf1737f0299c3719f1439767e642b2297f0fb0ed92aaccf876"
+  ],
+  "hydra_demo/feed_selection.py": [
+    "98d495a195412914a3b59d14eebb39c20cb4e3f9313a9e6b68a48e503cf2035c"
+  ],
+  "hydra_demo/feed_analysis.py": [
+    "14bab7b2e403c31b84c65a3da72ebb030848a6f47c865da3dc28e91451008f36"
+  ],
+  "hydra_ai_analyzer.py": [
+    "a8ab2044615ce22f99b49a11c4748fe7538790faf190ee8d02eb22f8f59ebe1c"
+  ],
+  "hydra_technical_metrics.py": [
+    "b6af28a97ee45c0260998fb0b015eccb346a248393cddda2ee7e3c721f89bb27"
+  ],
+  "demo_execution_worker.py": [
+    "2ce99924f6fbbaf0c2ce3ec09a9f2c1968b16d2f627d360ab4c9e56508148b1f"
+  ]
+}
