@@ -15,7 +15,7 @@ from hydra_demo.v7_dependencies import load as load_v7_dependencies
 load_v7_dependencies()
 
 import websockets
-from hydra_demo.candle_archive import CandleArchive
+from hydra_demo.candle_archive import CandleArchive, repair_timestamp_bom
 from hydra_demo.feed_status import publish_feed_status
 from hydra_demo.process_lock import process_lock
 from hydra_data_quality import completed_window_ready, load_and_check
@@ -1121,6 +1121,10 @@ async def main():
     if not token:
         raise RuntimeError("Empty guest token.")
 
+    repaired = repair_timestamp_bom(CSV_PATH)
+    if repaired:
+        print(f"CANDLE ARCHIVE REPAIR: removed {repaired} embedded timestamp BOM(s).", flush=True)
+
     state = {
         "last_saved_minute": load_last_saved_minute(),
         "current_candle": None,
@@ -1243,11 +1247,4 @@ if __name__ == "__main__":
             type(error).__name__,
             repr(error),
         )
-
-
-
-
-
-
-
-
+        raise SystemExit(1) from error

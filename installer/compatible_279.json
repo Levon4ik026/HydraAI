@@ -5,7 +5,8 @@
   ],
   "guest_feed_reconnect.py": [
     "50fe633549a879b0fa6aeda9a2d9f7e87ba8106b70054bd2c9d8e88b3ed573dd",
-    "968ccef5550c1e1f2d078c09637613a2c8da8f5ea104fa5f917f82fa7ec602f7"
+    "968ccef5550c1e1f2d078c09637613a2c8da8f5ea104fa5f917f82fa7ec602f7",
+    "b070d5245efcccec465bebe842f34c92fd30a192166469afb1f3a3ea0e63376d"
   ],
   "hydra_data_quality.py": [
     "12ec784cb741193ffbbd6c02e3b4a5891c5f89ab33963a8a30b3d8ec6631ba2e",
@@ -13,7 +14,8 @@
   ],
   "hydra_demo/candle_archive.py": [
     null,
-    "ff599e93d25b81ad6a624864e047e43becc24c666c44bf6fd4035e4bb3140a85"
+    "ff599e93d25b81ad6a624864e047e43becc24c666c44bf6fd4035e4bb3140a85",
+    "8fa1332a5c02f39b8c6bbd2e19e5872b8abb295d9b273390fd45485814f6e3e7"
   ],
   "hydra_demo/market_calendar.py": [
     "25fa4416c4656cd9edc1880d1367dfb05500d4b2d44753d9fc834f6c06d89141",
