@@ -169,11 +169,11 @@ async def run(project, log_path, before, steady, timeout):
             elif "FATAL ERROR" in text or "Traceback" in text:
                 observations["fatal"] = text
 
-    async def next_status(expected, wait):
+    async def next_status(expected, wait, details_contains=""):
         async def receive():
             while True:
                 event = await events.get()
-                if event["status"] == expected:
+                if event["status"] == expected and details_contains in event["details"]:
                     return event
         return await asyncio.wait_for(receive(), wait)
 
@@ -208,7 +208,7 @@ async def run(project, log_path, before, steady, timeout):
                 await next_status("DISCONNECTED", 8)
                 await next_status("CONNECTED", 5)
                 normal_recovery = time.monotonic() - dropped_at
-                assert market.sessions == 2 and observations["ready"] == 2
+                assert market.sessions == 2
                 print(f"Normal reconnect and archive revalidation: {normal_recovery:.2f}s", flush=True)
 
                 market.stall_next_open = True
@@ -219,16 +219,21 @@ async def run(project, log_path, before, steady, timeout):
                 await next_status("CONNECTED", timeout)
                 delayed_recovery = time.monotonic() - dropped_at
                 assert market.stalled_handshakes == 1 and market.omitted_requests == 1
-                assert observations["ready"] == 3 and market.sessions == 4, observations
+                assert market.sessions == 4, observations
                 assert any("opening handshake" in cause for cause in observations["disconnects"])
                 assert any("history page missing after" in cause for cause in observations["disconnects"])
 
+                await next_status("CONNECTING", 68, "Missing closed M1 candle")
+                await next_status("CONNECTED", 8)
+                assert market.sessions == 4
+                ready_count = observations["ready"]
                 ticks = observations["ticks"]
                 pongs = market.pongs
                 connected_since = time.monotonic()
+                print("Partial minute recovered from history; beginning ten uninterrupted minutes.", flush=True)
                 while time.monotonic() < connected_since + steady:
                     await asyncio.sleep(min(5, max(0, connected_since + steady - time.monotonic())))
-                    assert (observations["status"] == "CONNECTED" and observations["ready"] == 3
+                    assert (observations["status"] == "CONNECTED" and observations["ready"] == ready_count
                             and not observations["fatal"] and child.returncode is None), observations
                     elapsed = time.monotonic() - connected_since
                     if elapsed >= 65:

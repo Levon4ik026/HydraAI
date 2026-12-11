@@ -980,7 +980,20 @@ async def run_session(token, writer, file, state,
                     save_candle(writer, file, closed)
                     state["last_saved_minute"] = closed["minute"]
 
-                # Do not publish a partial first minute as a complete live candle.
+                # A session starting mid-minute has only part of that bar.
+                # If ticks cross into the next minute, obtain the full closed
+                # candle from period history before resuming the ready state.
+                expected_closed = minute - timedelta(minutes=1)
+                last_saved = state["last_saved_minute"]
+                if ready and (last_saved is None or last_saved < expected_closed):
+                    ready = False
+                    confirmed_history.clear()
+                    history_pages_requested = 0
+                    detail = f"Missing closed M1 candle through {expected_closed.isoformat()}"
+                    emit_status("CONNECTING", detail)
+                    if not history_page_pending:
+                        await request_history(time.time(), 150 * PERIOD)
+
                 if ready and current["complete"]:
                     emit_live_tick(tick_time, price, current)
 
