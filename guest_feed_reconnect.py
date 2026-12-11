@@ -41,6 +41,7 @@ MAX_TICK_AGE_SECONDS = 180
 MAX_FUTURE_SECONDS = 60
 MAX_RECONNECT_DELAY = 30
 STABLE_SESSION_SECONDS = 60
+HISTORY_RETRY_SECONDS = 3
 
 
 
@@ -585,91 +586,79 @@ async def run_session(token, writer, file, state,
     ) as ws:
 
         session_started = time.monotonic()
-        session_minutes = set()
         confirmed_history = {}
         ready = False
+        history_pages_requested = 0
+        history_page_pending = False
+        history_retry_at = None
+        max_history_pages = 100
 
-        def accept_history(payload, timestamp_offset=PO_TIME_OFFSET_SECONDS):
-            nonlocal ready
+        async def request_history(at, span):
+            nonlocal history_pages_requested, history_page_pending, history_retry_at
+            history_retry_at = None
+            if history_pages_requested >= max_history_pages:
+                print("HISTORY: maximum page limit reached.")
+                return
+            request = {
+                "asset": ASSET, "index": None, "time": at, "offset": span,
+                "period": PERIOD,
+            }
+            await ws.send("42" + json.dumps(["loadHistoryPeriod", request], separators=(",", ":")))
+            history_pages_requested += 1
+            history_page_pending = True
+            print(f"HISTORY PAGE REQUESTED: {history_pages_requested}, offset={span}s, EURUSD M1.")
+
+        async def accept_period_history(response):
+            nonlocal ready, history_page_pending, history_retry_at
+            if not history_page_pending:
+                print("HISTORY: response without pending request; skipped.")
+                return
+            if response.get("asset") != ASSET or response.get("period") != PERIOD:
+                print("HISTORY: response asset or period differs from pending request.")
+                return
+
+            history_page_pending = False
+            rows = response.get("data")
+            keys = ("time", "open", "close", "high", "low")
+            candles = [
+                [row[key] for key in keys]
+                for row in rows
+            ] if isinstance(rows, list) and all(
+                isinstance(row, dict) and all(key in row for key in keys) for row in rows
+            ) else []
+            print(f"LOAD HISTORY PARSED: asset={ASSET} period={PERIOD} converted={len(candles)}")
+            # Pagination returns Unix UTC timestamps. The subscription snapshot
+            # has different prices and is not part of this archive.
             minutes = merge_history_candles(
-                payload, file, writer, state, counters, timestamp_offset,
+                {"asset": ASSET, "period": PERIOD, "candles": candles},
+                file, writer, state, counters, timestamp_offset=0,
                 confirmed_history=confirmed_history,
             )
-            if ready or not minutes:
-                return
+
             now = datetime.now(timezone.utc)
             boundary = now.replace(second=0, microsecond=0)
-            window = {boundary - timedelta(minutes=i) for i in range(1, 276)}
-            session_minutes.update(minutes & window)
-            session_minutes.intersection_update(window)
-            if window <= session_minutes and completed_window_ready(
+            missing = [
+                boundary - timedelta(minutes=i)
+                for i in range(1, LIVE_CONTEXT_MINUTES + 1)
+                if boundary - timedelta(minutes=i) not in confirmed_history
+            ]
+            if not ready and (
+                not missing or missing[0] < boundary - timedelta(minutes=275)
+            ) and completed_window_ready(
                 load_and_check(file.name, now=now, revision_window=LIVE_CONTEXT_MINUTES), now
             ):
                 ready = True
                 state["ready_since"] = time.monotonic()
-                emit_status("CONNECTED", f"{ASSET}, M{PERIOD}")
+                emit_status("CONNECTED", f"{ASSET}, M1")
 
-        history_pages_requested = 0
-        history_page_pending = False
-        max_history_pages = 100
+            earliest = min(minutes) if minutes else None
+            if earliest is not None and missing and missing[-1] < earliest:
+                await request_history(int(earliest.timestamp()) - PERIOD, 51 * 60)
+            elif not ready and history_pages_requested < max_history_pages:
+                # The newest minute may have closed while older pages were in
+                # flight. Ask for the latest window again after a short pause.
+                history_retry_at = time.monotonic() + HISTORY_RETRY_SECONDS
 
-        async def request_next_history_page(history_data):
-            nonlocal history_pages_requested, history_page_pending
-
-            if not history_page_pending:
-                print("HISTORY: response without pending request; skipped.")
-                return
-
-            history_page_pending = False
-            boundary = datetime.now(timezone.utc).replace(second=0, microsecond=0)
-            if ready and all(
-                boundary - timedelta(minutes=i) in confirmed_history
-                for i in range(1, LIVE_CONTEXT_MINUTES + 1)
-            ):
-                return
-
-            valid_times = []
-            if isinstance(history_data, list):
-                for item in history_data:
-                    if isinstance(item, dict) and item.get("time") is not None:
-                        try:
-                            value = float(item["time"])
-                            if value > 0:
-                                valid_times.append(value)
-                        except (TypeError, ValueError, OverflowError):
-                            pass
-
-            if not valid_times:
-                print("HISTORY: no valid timestamps; pagination stopped.")
-                return
-
-            if history_pages_requested >= max_history_pages:
-                print("HISTORY: maximum page limit reached.")
-                return
-
-            older_request = {
-                "asset": ASSET,
-                "index": None,
-                "time": min(valid_times) - PERIOD,
-                "offset": 51 * 60,
-                "period": PERIOD,
-            }
-
-            await ws.send(
-                "42" + json.dumps(
-                    ["loadHistoryPeriod", older_request],
-                    separators=(",", ":"),
-                )
-            )
-
-            history_pages_requested += 1
-            history_page_pending = True
-
-            print(
-                f"HISTORY PAGE REQUESTED: "
-                f"{history_pages_requested + 1}, "
-                f"older candles, offset=3060 seconds."
-            )
         last_message_time = session_started
         heartbeat = {"ping": 0, "pong_sent": 0, "pong_received": 0}
         print("DIAG SESSION STARTED")
@@ -783,25 +772,9 @@ async def run_session(token, writer, file, state,
             '{"asset":"EURUSD","period":60}]'
         )
 
-        print(f"Subscribed to {ASSET}, M{PERIOD}.")
+        print(f"Subscribed to {ASSET}, M1.")
 
-        history_request = {
-            "asset": ASSET,
-            "index": None,
-            "time": time.time(),
-            "offset": 150 * 60,
-            "period": PERIOD,
-        }
-        history_page_pending = True
-
-        await ws.send(
-            "42" + json.dumps(
-                ["loadHistoryPeriod", history_request],
-                separators=(",", ":"),
-            )
-        )
-
-        print("HISTORY REQUEST SENT: 250 candles, EURUSD M1.")
+        await request_history(time.time(), 150 * PERIOD)
 
         print("Waiting for market ticks. Ctrl+C to stop.")
 
@@ -814,15 +787,20 @@ async def run_session(token, writer, file, state,
         last_status = time.monotonic()
 
         while True:
+            if history_retry_at is not None and time.monotonic() >= history_retry_at:
+                await request_history(time.time(), 150 * PERIOD)
             remaining = heartbeat_remaining(heartbeat)
+            receive_timeout = min(20.0, remaining)
+            if history_retry_at is not None:
+                receive_timeout = min(receive_timeout, max(0.001, history_retry_at - time.monotonic()))
 
             try:
-                msg = await asyncio.wait_for(
-                    ws.recv(), timeout=min(20.0, remaining)
-                )
+                msg = await asyncio.wait_for(ws.recv(), timeout=receive_timeout)
                 last_message_time = time.monotonic()
 
             except asyncio.TimeoutError:
+                if history_retry_at is not None and time.monotonic() >= history_retry_at:
+                    continue
                 silence = time.monotonic() - last_message_time
                 print(
                     "DIAG SILENCE:",
@@ -855,45 +833,8 @@ async def run_session(token, writer, file, state,
                         and packet[0] == "loadHistoryPeriodFast"
                         and isinstance(packet[1], dict)
                     ):
-                        response = packet[1]
-                        history_data = response.get("data", [])
-
-                        candles = []
-
-                        if isinstance(history_data, list):
-                            for item in history_data:
-                                if not isinstance(item, dict):
-                                    continue
-
-                                try:
-                                    candles.append([
-                                        item["time"],
-                                        item["open"],
-                                        item["close"],
-                                        item["high"],
-                                        item["low"],
-                                    ])
-                                except (KeyError, TypeError):
-                                    continue
-
-                        print(
-                            "HISTORY RESPONSE:",
-                            f"received={len(history_data) if isinstance(history_data, list) else 0}",
-                            f"converted={len(candles)}",
-                        )
-
-                        history_payload = {
-                            "asset": response.get("asset"),
-                            "period": response.get("period"),
-                            "candles": candles,
-                            "history": [],
-                        }
-
-                        accept_history(history_payload)
-                        await request_next_history_page(history_data)
-
+                        await accept_period_history(packet[1])
                         current = state.get("current_candle")
-                        continue
 
                     continue
 
@@ -916,77 +857,26 @@ async def run_session(token, writer, file, state,
 
             counters["binary_total"] += 1
 
+            payload = parse_tick_rows(msg)
             if event_name == "updateHistoryNewFast":
                 counters["history_messages"] += 1
-                counters["history_rows"] += 0
-            elif event_name == "updateStream":
-                counters["stream_messages"] += 1
-                counters["stream_rows"] += 0
-            else:
-                counters["other_messages"] += 1
-
-            payload = parse_tick_rows(msg)
-
-            if event_name == "updateHistoryNewFast" and isinstance(payload, dict):
-                accept_history(payload)
-                current = state.get("current_candle")
+                print("HISTORY: subscription snapshot skipped; waiting for requested period pages.")
                 continue
 
             if event_name == "loadHistoryPeriodFast" and isinstance(payload, dict):
-                history_data = payload.get("data", [])
-                candles = []
-                print("HISTORY RAW:", "asset=", repr(payload.get("asset")), "period=", repr(payload.get("period")), "data_type=", type(history_data).__name__, "count=", len(history_data) if isinstance(history_data, list) else "N/A", "first=", repr(history_data[0])[:500] if isinstance(history_data, list) and history_data else "EMPTY")
-
-                if isinstance(history_data, list):
-                    for item in history_data:
-                        if not isinstance(item, dict):
-                            continue
-                        try:
-                            candles.append([
-                                item["time"],
-                                item["open"],
-                                item["close"],
-                                item["high"],
-                                item["low"],
-                            ])
-                        except (KeyError, TypeError):
-                            continue
-
-                print(
-                    "LOAD HISTORY PARSED:",
-                    f"asset={payload.get('asset')}",
-                    f"period={payload.get('period')}",
-                    f"received={len(history_data) if isinstance(history_data, list) else 0}",
-                    f"converted={len(candles)}",
-                )
-
-                history_payload = {
-                    "asset": payload.get("asset"),
-                    "period": payload.get("period"),
-                    "candles": candles,
-                    "history": [],
-                }
-
-                accept_history(history_payload, timestamp_offset=0)
-
-                await request_next_history_page(history_data)
-
+                await accept_period_history(payload)
                 current = state.get("current_candle")
                 continue
 
-            if not isinstance(payload, list):
-                print(
-                    "DIAG INVALID STRUCTURE:",
-                    type(payload).__name__
-                )
+            if event_name != "updateStream":
+                counters["other_messages"] += 1
                 continue
-
+            counters["stream_messages"] += 1
+            if not isinstance(payload, list):
+                print("DIAG INVALID STRUCTURE:", type(payload).__name__)
+                continue
             rows = payload
-
-            if event_name == "updateHistoryNewFast":
-                counters["history_rows"] += len(rows)
-            elif event_name == "updateStream":
-                counters["stream_rows"] += len(rows)
+            counters["stream_rows"] += len(rows)
 
             for row in rows:
                 if counters.get("debug_rows", 0) < 5:
@@ -1000,10 +890,7 @@ async def run_session(token, writer, file, state,
                 if row[0] != ASSET:
                     continue
 
-                if event_name == "updateHistoryNewFast":
-                    counters["history_eurusd"] += 1
-                elif event_name == "updateStream":
-                    counters["stream_eurusd"] += 1
+                counters["stream_eurusd"] += 1
 
                 try:
                     stamp = float(row[1])
@@ -1065,10 +952,6 @@ async def run_session(token, writer, file, state,
                     and minute <= state["last_saved_minute"]
                 ):
                     counters["saved_minute_ticks"] += 1
-                    continue
-
-                # Historical or unrelated list messages must not construct live OHLC.
-                if event_name != "updateStream":
                     continue
 
                 current, closed, accepted = aggregate_observed_tick(current, tick_time, price)

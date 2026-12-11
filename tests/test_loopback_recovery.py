@@ -97,12 +97,13 @@ class LoopbackRecoveryTests(unittest.TestCase):
     def test_ready_session_receives_close_without_status(self):
         self.check_collector_retry(empty_close=True)
 
-    def test_collector_reconciles_113_candles_before_publishing_ready(self):
+    def test_period_history_wins_over_different_subscription_snapshot_at_minute_rollover(self):
         self.check_collector_retry(revision_conflicts=True)
 
     def check_collector_retry(self, *, roll_minute=False, interrupt_history=False, empty_close=False,
                               revision_conflicts=False):
-        boundary = datetime(2026, 11, 30, 15, tzinfo=timezone.utc)
+        boundary = (datetime(2026, 12, 11, 16, 45, tzinfo=timezone.utc) if revision_conflicts
+                    else datetime(2026, 11, 30, 15, tzinfo=timezone.utc))
         minutes = [boundary - timedelta(minutes=i) for i in range(275, 0, -1)]
 
         async def run(root):
@@ -153,41 +154,58 @@ class LoopbackRecoveryTests(unittest.TestCase):
                 await socket.send('451-["updateAssets"]')
                 await socket.send(b"{}")
                 await socket.recv()
-                await socket.recv()
+                request = await socket.recv()
+                self.assertEqual(json.loads(request[2:])[0], "loadHistoryPeriod")
                 if first_session and not interrupt_history:
                     # File is fresh, but this session has provided no candles.
                     await socket.wait_closed()
                     return
-                candles = [
-                    [int(minute.timestamp()) + feed.PO_TIME_OFFSET_SECONDS, 1, 1, 1, 1]
-                    for minute in minutes
-                ]
-                async def send_page(page):
-                    await socket.send('451-["updateHistoryNewFast"]')
-                    await socket.send("2")
-                    self.assertEqual(await socket.recv(), "3")
+
+                def row(minute):
+                    return dict(time=int(minute.timestamp()), open=1, high=1, low=1, close=1)
+
+                async def send_page(page, *, text=False):
                     self.assertFalse(connected_statuses)
-                    await socket.send(json.dumps({
-                        "asset": feed.ASSET, "period": feed.PERIOD, "candles": page,
-                    }).encode())
-                    # Pong synchronizes with the collector after the preceding merge.
+                    payload = dict(asset=feed.ASSET, period=feed.PERIOD, data=page)
+                    if text:
+                        await socket.send("42" + json.dumps(["loadHistoryPeriodFast", payload]))
+                    else:
+                        await socket.send('451-["loadHistoryPeriodFast"]')
+                        await socket.send(json.dumps(payload).encode())
+                    # Pong synchronizes after merge. The next history request
+                    # may arrive first if the collector still needs older bars.
                     await socket.send("2")
-                    self.assertEqual(await socket.recv(), "3")
+                    requests = []
+                    while (message := await socket.recv()) != "3":
+                        event, request = json.loads(message[2:])
+                        self.assertEqual(event, "loadHistoryPeriod")
+                        requests.append(request)
+                    return requests
 
                 if revision_conflicts:
-                    # Use the paginated binary event reported by the real collector.
-                    for page in (minutes[-150:], minutes[:-150]):
-                        self.assertFalse(connected_statuses)
-                        await socket.send('451-["loadHistoryPeriodFast"]')
-                        await socket.send(json.dumps(dict(asset=feed.ASSET, period=feed.PERIOD, data=[
-                            dict(time=int(minute.timestamp()), open=1, high=1, low=1, close=1)
-                            for minute in page
-                        ])).encode())
-                        request = await socket.recv()
-                        self.assertEqual(json.loads(request[2:])[0], "loadHistoryPeriod")
+                    # Replay the order and dimensions in the user's journal.
+                    await socket.send('451-["updateHistoryNewFast"]')
+                    await socket.send(json.dumps(dict(asset=feed.ASSET, period=feed.PERIOD, candles=[
+                        [int(minute.timestamp()) + feed.PO_TIME_OFFSET_SECONDS, 1, 2, 2, 1]
+                        for minute in minutes[-98:]
+                    ])).encode())
+                    first_page = [row(minute) for minute in minutes[-149:]] + [row(boundary)]
+                    self.assertEqual(first_page[0]["time"], 1796998560)
+                    older = await send_page(first_page)
+                    self.assertEqual(older[0]["time"], first_page[0]["time"] - 60)
+                    self.assertFalse(connected_statuses)
+                    clock.now.return_value = boundary + timedelta(minutes=1, seconds=1)
+                    earlier = [minutes[0] - timedelta(minutes=i) for i in range(24, 0, -1)]
+                    await send_page([row(minute) for minute in earlier + minutes[:-149]], text=True)
+                    self.assertFalse(connected_statuses)
+                    event, request = json.loads((await socket.recv())[2:])
+                    self.assertEqual(event, "loadHistoryPeriod")
+                    self.assertEqual(request["offset"], 150 * 60)
+                    await send_page([row(minutes[-1]), row(boundary)])
                     await socket.wait_closed()
                     return
 
+                candles = [row(minute) for minute in minutes]
                 if interrupt_history:
                     if first_session:
                         await send_page(candles[:-1])
@@ -201,8 +219,7 @@ class LoopbackRecoveryTests(unittest.TestCase):
                         clock.now.return_value = boundary + timedelta(minutes=1)
                     await send_page(candles[-1:])
                     if roll_minute:
-                        stamp = int(boundary.timestamp()) + feed.PO_TIME_OFFSET_SECONDS
-                        await send_page([[stamp, 1, 1, 1, 1]])
+                        await send_page([row(boundary)])
                 if empty_close:
                     await socket.close(code=None)
                 else:
@@ -216,12 +233,13 @@ class LoopbackRecoveryTests(unittest.TestCase):
                     patch.object(feed, "CSV_PATH", path),
                     patch.object(feed, "LOG_PATH", root / "connections.csv"),
                     patch.object(feed, "MAX_RECONNECT_DELAY", 0),
+                    patch.object(feed, "HISTORY_RETRY_SECONDS", 0.05),
                     patch.dict(feed.os.environ, {"HYDRA_GUEST_TOKEN": "fixture",
                                                  "HYDRA_V7_FEED_MARKER": str(marker)}),
                     patch.object(feed, "emit_status", side_effect=emit_status),
                     patch.object(feed, "datetime", wraps=datetime) as clock,
                 ):
-                    clock.now.return_value = boundary
+                    clock.now.return_value = boundary + timedelta(seconds=58) if revision_conflicts else boundary
                     task = asyncio.create_task(feed.main())
                     try:
                         observed = [await asyncio.wait_for(events.get(), 3) for _ in range(5)]
@@ -238,8 +256,9 @@ class LoopbackRecoveryTests(unittest.TestCase):
                             observed[4][1],
                         )
                         if revision_conflicts:
-                            restored = load_and_check(path, now=boundary)
-                            self.assertTrue(completed_window_ready(restored, boundary))
+                            restored_at = boundary + timedelta(minutes=1)
+                            restored = load_and_check(path, now=restored_at)
+                            self.assertTrue(completed_window_ready(restored, restored_at))
                             self.assertEqual(restored["report"]["revision_conflict_minutes"], 0)
                             self.assertEqual({bar["close"] for bar in restored["candles"]}, {1})
                             self.assertEqual(len(list(root.glob("*.csv.bak"))), 1)
